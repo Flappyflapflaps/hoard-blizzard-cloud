@@ -49,6 +49,18 @@ buy expensive bind-on-equip gear when it is posted cheap, relist it high, wait a
   B5. At most 2 a snapshot and 10 a day, one item at most every 12 hours, a listing never twice (shared with the deals above), same quiet hours.
   Settings (settings.json): "big_on" (false = off), "big_min_level" (40), "big_min_profit" (copper).
 
+NUGGETS (build plan J6, 27 Nov 2026): the finder rule already runs on every hourly snapshot on the PC (nuggets.py, J2) and writes its finds to
+tools\\data\\nuggets\\latest.json. push_nuggets() sends the best of them to the same phone, after that step, on the PC only:
+  N1. Grade Strong only (the honest hit rate measured 27 Nov: 77% of 251 buys), the roll's suffix on the fast list (dials "fast_suffixes",
+      the Moneymakers set), profit after the cut of 1 gold or more. Dials, read on the PC from rates/dials.json "pc": nugget_grades
+      (1 = Strong only, 2 = Strong and Good), nugget_min_profit (copper, never under 1 gold), nugget_push (1 on, 0 off: off = nothing is read,
+      sent or written). Each has its hard limit in dials.py PC_LIMITS; a missing or unsound dial keeps the shipped value.
+  N2. Best first by profit x Sure %. At most 2 pushes a snapshot and 10 a day, one push per row, a listing never twice (the same memory as the
+      deals and big tickets), each latest.json looked at once, nothing from a snapshot over 2 hours old, the same quiet hours (a row found in
+      quiet hours is not marked, so it goes out with the next snapshot if it is still listed). The deals' "on": false stops these too.
+  N3. One short line: item and roll, level, price, Sell at (the lower of Worth and the cheapest lookalike), profit after the cut, Sure %, and
+      "seen HH:MM" in UK time. A broken or missing file, or a failed push, is one log line; it never raises.
+
 Rules for the code (tests: tools/tests/test_deal_alerts.py): never raises and never fails or marks as stuck an auto-update run; never buys;
 only acts on a snapshot it has not looked at, under 2 hours old; settings "on": false turns it off.
 
@@ -94,6 +106,11 @@ BIG_RATIO = 0.5                         # B3
 BIG_MIN_PROFIT = 20000                  # B3: 2 gold, copper (24 Nov 18:23 snapshot: 16 listings passed at 2g, 7 of them gone within a day; 9% of all 40+ BoE listings went)
 BIG_WEEK = 7.0                          # B4
 BIG_MAX_PER_SNAPSHOT, BIG_MAX_PER_DAY = 2, 10   # B5
+
+NUG_MAX_PER_SNAPSHOT, NUG_MAX_PER_DAY = 2, 10   # N2
+NUG_DIALS = {"nugget_push": 1, "nugget_grades": 1, "nugget_min_profit": MIN_PROFIT}     # N1: the shipped values (rates/dials.json "pc")
+NUG_FAST = ("tiger", "knight", "sorcerer", "physician", "defender", "monkey", "bear", "beast")   # N1: the shipped fast list (dials "fast_suffixes")
+NUG_GRADES = {1: ("strong",), 2: ("strong", "good")}
 
 DEFAULTS = {"on": True, "max_per_snapshot": MAX_PER_SNAPSHOT, "max_per_day": MAX_PER_DAY, "min_profit": MIN_PROFIT,
             "quiet_from": QUIET[0], "quiet_to": QUIET[1], "max_price": 0,
@@ -724,6 +741,127 @@ def run(now, data_dir=None, hoard_dir=None, http=None, gear_csv=None, dry=False)
         return " | ".join(said)
     except Exception as exc:  # noqa: BLE001 - a courtesy: never fails a run
         return f"Deal alerts: skipped ({type(exc).__name__}: {str(exc)[:120]})"
+
+
+# ---------------------------------------------------------------------------
+# nuggets: the finder's Strong buys from the hourly snapshot (N1-N3)
+
+def nugget_rules(dials_path=None):
+    """N1 from the dials file: {"on", "grades", "min_profit", "fast"}. A missing or unsound dial keeps its shipped value. Never raises."""
+    pc, lists = {}, {}
+    try:
+        import dials
+        _up, _vals, lists, pc = dials.read_dials(dials_path)
+    except Exception:  # noqa: BLE001
+        pass
+    get = lambda k: pc.get(k, NUG_DIALS[k])  # noqa: E731
+    return {"on": bool(get("nugget_push")), "grades": NUG_GRADES.get(int(get("nugget_grades")), NUG_GRADES[1]),
+            "min_profit": max(MIN_PROFIT, int(get("nugget_min_profit"))), "fast": tuple(lists.get("fast_suffixes") or NUG_FAST)}
+
+
+def _suffix_word(roll):
+    """"of the Monkey" -> "monkey" (the dials' fast list holds the bare words)"""
+    w = str(roll or "").strip().lower()
+    for head in ("of the ", "of "):
+        if w.startswith(head):
+            return w[len(head):]
+    return w
+
+
+def _roll_title(roll):
+    return " ".join(p if p in ("of", "the") else p[:1].upper() + p[1:] for p in str(roll).lower().split())
+
+
+def find_nuggets(doc, rules):
+    """latest.json -> the rows that pass N1, best first by profit x Sure (Sure None when the finder had no rate). Unsound rows are dropped."""
+    out = []
+    rows = doc.get("rows") if isinstance(doc, dict) else None
+    for r in rows if isinstance(rows, list) else []:
+        try:
+            if not isinstance(r, dict) or r.get("grade") not in rules["grades"] or _suffix_word(r.get("roll")) not in rules["fast"]:
+                continue
+            aid, price, profit = int(r["aid"]), int(r["price"]), int(r["profit"])
+            sell = int(min(float(r["worth"]), float(r["look"])))
+            req = int(r["req"])
+            sure = r.get("sure")
+            sure = float(sure) if isinstance(sure, (int, float)) and not isinstance(sure, bool) and 0 < sure < 1 else None
+            if aid <= 0 or price <= 0 or profit < rules["min_profit"]:
+                continue
+            name = str(r.get("name") or "") or f"item {_int0(r.get('item'))}"
+            roll = str(r.get("roll") or "")
+            if roll and roll.lower() not in name.lower():
+                name += " " + _roll_title(roll)
+            out.append({"aid": str(aid), "key": str(r.get("key") or ""), "iid": _int0(r.get("item")), "name": name, "req": req,
+                        "unit": price, "sell": sell, "profit": profit, "sure": sure, "grade": r["grade"]})
+        except (KeyError, TypeError, ValueError):
+            continue
+    out.sort(key=lambda d: (-d["profit"] * (d["sure"] if d["sure"] is not None else 1.0), d["aid"]))
+    return out
+
+
+def nugget_message(d, snap):
+    """(title, body, click URL) for one nugget push: one short line."""
+    _h, hm = uk_time(snap)
+    sure = f", Sure {d['sure'] * 100:.0f}%" if d["sure"] is not None else ""
+    body = (f"{d['name']}, lvl {d['req']}, {money(d['unit'])}, Sell at {money(d['sell'])}, profit {money(d['profit'])} after the cut"
+            f"{sure}, seen {hm}")
+    click = f"https://www.wowhead.com/classic/item={d['iid']}" if d["iid"] else ""
+    return f"Hoard strong buy: {d['name']} {money(d['unit'])}", body, click
+
+
+def push_nuggets(now, data_dir=None, http=None, dials_path=None):
+    """After nuggets.run on a new snapshot: push the best Strong rows of data\\nuggets\\latest.json (N1-N3). Returns a short log text ("" when
+    there was nothing to do). Never raises. PC only: the cloud has no finder, so this does not wait for the cloud's alerts."""
+    sent_n = 0
+    try:
+        rules = nugget_rules(dials_path)
+        if not rules["on"]:
+            return ""
+        data = Path(data_dir or DATA_DIR)
+        alerts = data / "alerts"
+        if not (alerts / "settings.json").is_file():
+            return ""                                                   # no phone set up on this PC
+        doc = _read_json(data / "nuggets" / "latest.json", None)
+        if not isinstance(doc, dict):
+            return ""
+        snap = doc.get("snap")
+        if not isinstance(snap, (int, float)) or isinstance(snap, bool) or snap <= 0:
+            return ""
+        snap = int(snap)
+        state_path = alerts / "state.json"
+        state = _read_json(state_path, {})
+        state = state if isinstance(state, dict) else {}
+        if snap <= _int0(state.get("nug_snap")) or now - snap > MAX_AGE:
+            return ""
+        settings = load_settings(alerts)
+        if not settings.get("on", True) or quiet_now(now, settings):
+            return ""                                                   # quiet: nothing marked, so a row still listed goes out next time
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        today = _int0(state.get("nug_today")) if state.get("nug_day") == day else 0
+        sent = {k: v for k, v in (state.get("sent") or {}).items() if now - float(v) < SENT_KEEP} if isinstance(state.get("sent"), dict) else {}
+        room = min(NUG_MAX_PER_SNAPSHOT, NUG_MAX_PER_DAY - today)
+        picked = []
+        for d in find_nuggets(doc, rules):
+            if len(picked) >= room:
+                break
+            if d["aid"] in sent or any(p["aid"] == d["aid"] or (d["key"] and p["key"] == d["key"]) for p in picked):
+                continue
+            picked.append(d)
+        state.update(nug_snap=snap, nug_day=day, nug_today=today, sent=sent)
+        try:
+            for d in picked:
+                title, body, click = nugget_message(d, snap)
+                send_ntfy(settings["topic"], title, body, click, http=http, tags=("gem",))
+                sent[d["aid"]] = int(now)
+                sent_n += 1
+                state["nug_today"] = today + sent_n
+        finally:
+            _write_json(state_path, state)
+        if not picked:
+            return ""
+        return f"Nugget alerts: sent {sent_n} to the phone (" + "; ".join(f"{d['name']} {money(d['unit'])}" for d in picked)[:200] + ")"
+    except Exception as exc:  # noqa: BLE001 - a courtesy: never fails a run
+        return f"Nugget alerts: skipped after {sent_n} sent ({type(exc).__name__}: {str(exc)[:120]})".replace("\n", " ")
 
 
 def main(argv=None):

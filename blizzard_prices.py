@@ -91,12 +91,26 @@ MATCH_MIN_MARGIN = 0.15
 MAX_GAP = int(2.5 * 3600)                              # snapshots further apart than this are not compared for sales
 KEEP_DAYS = 8
 SOLD_DIR = "sold"                                      # data\blizzard\sold\YYYY-MM-DD.json.gz: every listing that vanished, with its price
-SOLD_KEEP_DAYS = 35
+SOLD_KEEP_DAYS = 35                                    # days the working folder holds; older days move to sold\old\ (never deleted) ...
+SOLD_KEEP_FOREVER = True                               # ... the owner, 27-28 Nov 2026: "Keep all raw Blizzard data", "Hold data forever". False = deleted
+SOLD_OLD_DIR = "old"
 SOLD_PRICE_HOURS = 48                                  # Hoard is handed what each item / roll sold for over this long (sold_prices)
+
+
+def sold_hours():
+    """SOLD_PRICE_HOURS, or the dial in rates/dials.json ("pc": {"sold_hours"}, 24 to 96; Hoard SPEC 248) when there is a sound one. Never raises:
+    a copy without dials.py (the public cloud collector) keeps 48."""
+    try:
+        import dials
+        return int(dials.pc_value("sold_hours", SOLD_PRICE_HOURS))
+    except Exception:  # noqa: BLE001
+        return SOLD_PRICE_HOURS
 SOLD_PRICE_SLACK = 1.02                                # a sale counts only when it was the cheapest listing of its key (x this): dearer ones that went are likely cancels
 SNAP_DIR = "snapshots"                                 # data\blizzard\snapshots\YYYY-MM-DD\HHMMZ.json.gz: every hourly snapshot, whole, as Blizzard sent it
 SNAP_MIN_FREE = 20 * 1024 ** 3                         # no snapshot kept while the drive has under 20 GB free (Hoard's figures go on regardless)
 SNAP_MAX_BYTES = 30 * 1024 ** 3                        # over 30 GB of snapshots (about 2 years at ~40 MB a day): the oldest days go first
+SNAP_KEEP_FOREVER = True                               # the owner: "Keep all raw Blizzard data" (27 Nov 2026), "Hold data forever" (28 Nov): no day is
+                                                       # ever trimmed; SNAP_MIN_FREE still stops NEW snapshots. False = the 30 GB rule above
 SALES_DAYS = 7
 SALES_MIN_HOURS = 12
 MARKET_SHARE = 0.15                                    # "usual price" = average of the cheapest 15% of units on sale
@@ -530,7 +544,7 @@ def snapshot_index(rows, prev=None, snap=0):
 
 def log_sold(data_dir, prev_snap, new_snap, listings, keep_days=SOLD_KEEP_DAYS):
     """Adds the hour watched ([prev_snap, new_snap] under "w") and each vanished listing ([aid, key, qty, unit, firstSeen, goneBy, low] under "s")
-    to data\\blizzard\\sold\\<day of new_snap>.json.gz, and drops day files older than keep_days. For the sniper tip grader and the backtest
+    to data\\blizzard\\sold\\<day of new_snap>.json.gz, and moves day files older than keep_days into sold\\old\\ (SOLD_KEEP_FOREVER). For the sniper tip grader and the backtest
     (hoard-tools backtest/tipgrade.py): the price each listing went at, which sales.json does not keep."""
     import time as _t
     folder = Path(data_dir) / SOLD_DIR
@@ -549,9 +563,27 @@ def log_sold(data_dir, prev_snap, new_snap, listings, keep_days=SOLD_KEEP_DAYS):
     for p in folder.glob("*.json.gz"):
         if p.name[:10] < cutoff:
             try:
-                p.unlink()
+                if SOLD_KEEP_FOREVER:
+                    _keep_old_day(p, folder / SOLD_OLD_DIR)
+                else:
+                    p.unlink()
             except OSError:
                 pass
+
+
+def _keep_old_day(p, old_dir):
+    """Moves a sold-log day out of the working folder into old_dir (nothing is ever deleted). A day already there is never overwritten: an
+    identical copy just leaves the working folder, a different one is kept beside it as <day>.1.json.gz, .2, ..."""
+    old_dir.mkdir(parents=True, exist_ok=True)
+    dest = old_dir / p.name
+    n = 0
+    while dest.exists():
+        if dest.read_bytes() == p.read_bytes():
+            p.unlink()
+            return
+        n += 1
+        dest = old_dir / f"{p.name[:10]}.{n}.json.gz"
+    os.replace(p, dest)
 
 
 def sold_prices(data_dir, now, hours=SOLD_PRICE_HOURS):
@@ -605,7 +637,8 @@ def _mb(n):
 def keep_snapshot(data_dir, snap, body):
     """Keeps one hourly snapshot whole (Blizzard's own answer, gzip) as data\\blizzard\\snapshots\\<day>\\<HHMM>Z.json.gz, for the backtest,
     the tip grader and any later look at price history (the owner, 24 Nov 2026: "Do you have all the price history from today? Like each hourly?").
-    Not while the drive has under SNAP_MIN_FREE free; over SNAP_MAX_BYTES the oldest days go first (never today's). Returns a short note."""
+    Not while the drive has under SNAP_MIN_FREE free. Every day is kept for good (SNAP_KEEP_FOREVER, the owner 27-28 Nov 2026); with it switched off,
+    over SNAP_MAX_BYTES the oldest days go first (never today's). Returns a short note."""
     import shutil
     import time as _t
     root = Path(data_dir) / SNAP_DIR
@@ -623,7 +656,7 @@ def keep_snapshot(data_dir, snap, body):
     sizes = {p: sum(f.stat().st_size for f in p.glob("*.json.gz")) for p in days}
     total = sum(sizes.values())
     for p in days:
-        if total <= SNAP_MAX_BYTES or p.name >= day:
+        if SNAP_KEEP_FOREVER or total <= SNAP_MAX_BYTES or p.name >= day:
             break
         shutil.rmtree(p, ignore_errors=True)
         total -= sizes[p]
@@ -673,7 +706,7 @@ def _num(f):
 BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
-def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None):
+def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
@@ -694,7 +727,7 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
            "do",
            f'local B = {{ v = 1, house = {int(house)}, name = "{safe_name}", updated = {int(updated)}, '
            f"hours = {_num(hours)}, count = {len(items)}, items = {{}}, rolls = {{}}{', piles = {}' if piles else ''}"
-           f"{(', soldHours = ' + str(int(SOLD_PRICE_HOURS)) + ', sold = {}') if sold else ''} }}",
+           f"{(', soldHours = ' + str(int(sold_window)) + ', sold = {}') if sold else ''} }}",
            "local function put(into, rows) for k, v in pairs(rows) do into[k] = v end end"]
 
     def chunks(where, lines):
@@ -866,8 +899,9 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
         _write_json(data / "sales.json", days)
         rates, hours = per_day(days, new_snap)
         summary = summarize(rows)
-        sold_for = sold_prices(data, new_snap)           # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet)
-        _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for))
+        sold_win = sold_hours()                            # (the sold_hours dial, Hoard SPEC 248: 48 unless the loop moved it)
+        sold_for = sold_prices(data, new_snap, sold_win)  # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet)
+        _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for, sold_window=sold_win))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

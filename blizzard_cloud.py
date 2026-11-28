@@ -12,7 +12,7 @@ readers it needs, the public item table and four small Hoard tables:
 
     CLOUD (collect, every hour)                               PC (sync, every auto-update run while it is on)
     1. gets back what it knew last hour                       1. reads the cloud's status (one small file)
-    2. reads Blizzard's newest snapshot (blizzard_prices)     2. downloads every hourly snapshot it does not have yet (14 days back)
+    2. reads Blizzard's newest snapshot (blizzard_prices)     2. downloads every hourly snapshot it does not have yet (59 days back)
     3. keeps the snapshot whole, and the sold log             3. takes the cloud's sold log days
     4. sends the phone alerts (deal_alerts, same rules)       4. once the cloud has run a whole day: takes the cloud's figures for Hoard
     5. puts it all back for the next hour and for the PC         instead of downloading the snapshot itself
@@ -46,7 +46,8 @@ Rules (tests: tools/tests/test_blizzard_cloud.py):
 By hand:  python tools/blizzard_cloud.py --collect   (what the GitHub workflow runs; needs GITHUB_TOKEN and the two Blizzard secrets)
           python tools/blizzard_cloud.py --status    (on the PC: what the cloud says, downloads nothing else)
           python tools/blizzard_cloud.py --fetch <folder> [--days 2]   (status.json, the sold log of the last days and the newest
-                                                     snapshot, e.g. for the daily strategy run in a Claude cloud session)
+                                                     snapshot, e.g. for the daily strategy run in a Claude cloud session;
+                                                     --others adds every other house; no GitHub API? the public links are used)
 """
 import gzip
 import io
@@ -88,7 +89,8 @@ LIVE_FOR = int(2.5 * 3600)                             # the cloud counts as liv
 PROVEN_AFTER = 24 * 3600                               # the PC takes the cloud's figures only after the cloud has run this long
 SYNC_EVERY = 10 * 60                                   # the PC looks at most this often (every auto-update run is 15 minutes)
 SYNC_FAIL_RETRY = 30 * 60
-SYNC_DAYS = 14                                         # snapshots the PC fetches back (older ones stay in the cloud for 62 days)
+SYNC_DAYS = 59                                         # snapshots the PC fetches back: all the cloud still holds (62 days, a little margin), so a PC
+                                                       # off for up to two months loses no hour (the owner 28 Nov 2026: "Hold data forever"; was 14)
 SYNC_MAX_FILES = 40                                    # snapshot files per PC run (~70 MB), newest first; the rest next run
 STATE_FILES = ("blizzard/prev.json.gz", "blizzard/sales.json", "blizzard/block.lua.txt", "blizzard/index.json",
                "tsm/region-eu.csv", "tsm/realm-eu-normal-horde.csv", "alerts/state.json", "cloud.json")   # never alerts/settings.json (the topic)
@@ -445,6 +447,16 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
             status["others"] = osum
             log.extend(olog)
 
+        # 6c. one ready CrowdPrices.lua per house for a friend's PC (friend_prices.py, the owner 28 Nov 2026: "walk him through how to at least get
+        #     the Blizzard data"): public release "hoard-prices", no key or sign-in needed to download. Blizzard's block only, never TSM's.
+        #     ON since the owner said yes (28 Nov 2026, 22:23 UTC). Off: friend_prices.ON = False, or the repo variable HOARD_FRIEND_PRICES=0.
+        import friend_prices
+        if friend_prices.enabled(env):
+            import crowd_prices as _cp
+            flog = []
+            status["friends"] = friend_prices.publish(now, api, friend_prices.collect(bz / B.BLOCK_FILE, _cp.REALM, work / "others"), flog)
+            log.extend(flog)
+
         # 7. tidy: sold days and snapshot months the cloud no longer keeps (the PC has its own copies)
         for a in list(rel.get("assets", [])):
             if a["name"].startswith("sold-") and a["name"][5:15] < _day(now - SOLD_KEEP_DAYS * 86400):
@@ -672,6 +684,55 @@ def fetch(api, now, out_dir, days=2):
     return wrote
 
 
+PUBLIC_URL = "https://github.com/{repo}/releases/download/{tag}/{name}"
+
+
+def public_get(tag, name, repo=CLOUD_REPO):
+    """A release file's bytes through the plain public download link (no sign-in, no api.github.com), or None when there is no such file.
+    The public repo's files are open to anyone, so a Claude session that cannot reach the GitHub API (403 there) still gets them."""
+    url = PUBLIC_URL.format(repo=repo, tag=urllib.parse.quote(tag), name=urllib.parse.quote(name))
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=TIMEOUT) as resp:
+            body = resp.read(MAX_ASSET + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if len(body) > MAX_ASSET:
+        raise ValueError("file far bigger than expected")
+    return body
+
+
+def snapshot_name(snap):
+    """Unix time of a snapshot -> its file name in blizzard-snapshots-<month>, e.g. "2026-11-27T0821Z.json.gz"."""
+    return snapshot_asset_name(_day(snap), time.strftime("%H%MZ.json.gz", time.gmtime(snap)))
+
+
+def fetch_public(now, out_dir, days=2, get=public_get):
+    """fetch() without the GitHub API: the same files, by name. The newest snapshot is named from status.json's "snap"."""
+    out, wrote = Path(out_dir), []
+    raw = get(STATE_TAG, STATUS_ASSET)
+    if raw is None:
+        return wrote
+    _write_bytes(out / STATUS_ASSET, raw)
+    wrote.append(out / STATUS_ASSET)
+    for d in range(days):
+        day = _day(now - d * 86400)
+        blob = get(STATE_TAG, SOLD_ASSET.format(day=day))
+        if blob is not None:
+            _write_bytes(out / "sold" / f"{day}.json.gz", blob)
+            wrote.append(out / "sold" / f"{day}.json.gz")
+    snap = int(json.loads(raw.decode("utf-8")).get("snap") or 0)
+    if snap:
+        name = snapshot_name(snap)
+        blob = get(SNAP_TAG.format(month=name[:7]), name)
+        if blob is not None:
+            p = snapshot_local_path(out / "snapshots", name)
+            _write_bytes(p, blob)
+            wrote.append(p)
+    return wrote
+
+
 # ---------------------------------------------------------------------------
 # The relay: GitHub's own hourly timer never fired in the public repo (26 Nov 2026: 10 hours, not one scheduled run), so each run
 # starts the next one itself. A run collects, waits until the next :52, starts a fresh run (a workflow's own token may start
@@ -747,13 +808,19 @@ def main(argv=None):
         out = argv[i + 1] if len(argv) > i + 1 and not argv[i + 1].startswith("--") else "blizzard-cloud-data"
         days = int(argv[argv.index("--days") + 1]) if "--days" in argv else 2
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or git_token() or ""   # "" = a session whose proxy signs in
-        api = GitHubReleases(token, repo=CLOUD_REPO)
-        for p in fetch(api, time.time(), out, days):
+        api, now = GitHubReleases(token, repo=CLOUD_REPO), time.time()
+        import other_houses                                  # --others: every other house too, into <dir>/others/<house>/
+        try:
+            wrote = fetch(api, now, out, days)
+            if "--others" in argv:
+                wrote += other_houses.fetch(api, now, out, days)
+        except (OSError, ValueError) as exc:                 # e.g. 403: this session cannot reach the GitHub API
+            print(f"GitHub API refused ({_why(exc)}); using the public download links instead")
+            wrote = fetch_public(now, out, days, public_get)
+            if "--others" in argv:
+                wrote += other_houses.fetch_public(now, out, public_get, days)
+        for p in wrote:
             print(p)
-        if "--others" in argv:                               # the other Horde houses too (other_houses.py), into <dir>/others/<house>/
-            import other_houses
-            for p in other_houses.fetch(api, time.time(), out, days):
-                print(p)
         return 0
     print(__doc__)
     return 0

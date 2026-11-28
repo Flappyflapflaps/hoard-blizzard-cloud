@@ -341,7 +341,7 @@ def _stamp(t):
 
 def _block(blizzard_dir, timing=True):
     """Blizzard's block for the game file (blizzard_prices.py), then the best-times block (blizzard_timing.py, Hoard SPEC 241) when there is
-    one, or "" (none yet / not asked for). timing=False: Blizzard's block alone (the safety net below)."""
+    one, then the confidence rates (confidence_rates.py, Hoard SPEC 247), the dials (dials.py, Hoard SPEC 248) and the nuggets (nuggets.py, build plan J2), or "" (none yet / not asked for). timing=False: Blizzard's block alone (the safety net below)."""
     if blizzard_dir is None:
         return ""
     try:
@@ -358,6 +358,31 @@ def _block(blizzard_dir, timing=True):
             more = ""
         if more.startswith("-- When things sell") and len(more) < 4 * 1024 * 1024:
             text = (text + ("" if not text or text.endswith("\n") else "\n") + more) if text else more
+        # Hoard SPEC 247 (26 Nov 2026): how often each grade of buy sold for a profit (rates/confidence.json, rewritten each morning by the tip grader); rides with the best-times block
+        try:
+            import confidence_rates
+            conf = confidence_rates.block_text()
+        except Exception:  # noqa: BLE001
+            conf = ""
+        if conf.startswith("-- Confidence rates") and len(conf) < 64 * 1024:
+            text = (text + ("" if not text or text.endswith("\n") else "\n") + conf) if text else conf
+        # Hoard SPEC 248 (26 Nov 2026): the dials the self-improving loop may turn (rates/dials.json); Hoard checks every limit again
+        try:
+            import dials
+            dl = dials.block_text()
+        except Exception:  # noqa: BLE001
+            dl = ""
+        if dl.startswith("-- Dials") and len(dl) < 64 * 1024:
+            text = (text + ("" if not text or text.endswith("\n") else "\n") + dl) if text else dl
+        # build plan J2 (27 Nov 2026): the Strong and Good buys the finder saw in the newest hourly snapshot (nuggets.py, data\\nuggets\\latest.json),
+        # at most 40 rows; a Hoard that does not know Hoard.CrowdPrices.nuggets ignores it
+        try:
+            import nuggets
+            ng = nuggets.block_text(Path(blizzard_dir).parent)
+        except Exception:  # noqa: BLE001
+            ng = ""
+        if ng.startswith("-- Nuggets") and len(ng) < 64 * 1024:
+            text = (text + ("" if not text or text.endswith("\n") else "\n") + ng) if text else ng
     return text
 
 

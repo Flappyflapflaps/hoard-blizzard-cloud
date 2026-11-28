@@ -48,7 +48,7 @@ OTHER_SNAP_KEEP_DAYS = 14                              # the comparison needs a 
 SOLD_KEEP_DAYS = 35
 MAX_OTHERS = 16                                        # never more houses than this, whatever a survey finds (Forever EU, 26 Nov 2026: 15 listed)
 SURVEY_V = 2                                           # 2: houses with listings that match no TSM file are kept too (26 Nov: 116, 117)
-HOUSE_FILES = ("prev.json.gz", "sales.json")           # what each house carries from one hour to the next
+HOUSE_FILES = ("prev.json.gz", "sales.json", "block.lua.txt")   # what each house carries from one hour to the next (block: friend_prices.py, 28 Nov 2026)
 
 
 def _day(t):
@@ -226,6 +226,12 @@ def run(now, api, creds, work_dir, main_house, blizzard_http=None, tsm_fetch=Non
             return summary, log
 
         ids = [h for _l, h, _r in todo]
+        try:   # friend_prices.py (28 Nov 2026): which house is which, for the friends' price files built after this run
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "friend.json").write_text(json.dumps({str(h): {"label": l, "tsm": ((sv.get("houses") or {}).get(l) or {}).get("tsm") or ""}
+                                                          for l, h, _r in todo}, sort_keys=True), encoding="utf-8")
+        except (OSError, ValueError, TypeError):
+            pass
         a = _asset(rel, STATE_ASSET)
         if a:
             unpack(api.download(a), folder, ids)
@@ -348,4 +354,41 @@ def fetch(api, now, out_dir, days=2):
                 p.write_bytes(api.download(names[-1]))
                 wrote.append(p)
                 break
+    return wrote
+
+
+def fetch_public(now, out_dir, get, days=2):
+    """fetch() without the GitHub API (get(tag, name) -> bytes or None, e.g. blizzard_cloud.public_get). Each house's newest snapshot is
+    named from the "snap" that out_dir/status.json (written just before by blizzard_cloud.fetch_public) gives for it."""
+    import blizzard_cloud as C
+    out, wrote = Path(out_dir) / "others", []
+    raw = get(OTHERS_TAG, SURVEY_ASSET)
+    if raw is None:
+        return wrote
+    out.mkdir(parents=True, exist_ok=True)
+    (out / SURVEY_ASSET).write_bytes(raw)
+    wrote.append(out / SURVEY_ASSET)
+    try:
+        st = json.loads((Path(out_dir) / C.STATUS_ASSET).read_text(encoding="utf-8"))
+        snaps = {int(h["house"]): int(h.get("snap") or 0) for h in st["others"]["houses"].values()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        snaps = {}
+    for _label, hid, _r in others_of(json.loads(raw.decode("utf-8")), 0):
+        hdir = out / str(hid)
+        for d in range(days):
+            day = _day(now - d * 86400)
+            blob = get(OTHERS_TAG, SOLD_ASSET.format(house=hid, day=day))
+            if blob is not None:
+                p = hdir / "sold" / f"{day}.json.gz"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+                wrote.append(p)
+        if snaps.get(hid):
+            name = C.snapshot_name(snaps[hid])
+            blob = get(SNAP_TAG.format(house=hid, month=name[:7]), name)
+            if blob is not None:
+                p = hdir / "snapshots" / name[:10] / name[11:]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+                wrote.append(p)
     return wrote

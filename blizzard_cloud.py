@@ -32,7 +32,9 @@ The two Blizzard codes, the phone's ntfy topic and the master key live ONLY in t
 BLIZZARD_CLIENT_SECRET, HOARD_NTFY_TOPIC and HOARD_MASTER_KEY (the owner pastes them once on GitHub's own page; secrets stay locked in a public
 repo too). They are never written to a release, a log or the repo. Without the codes the robot only says "waiting for the Blizzard codes";
 without the topic, the key or the rules pack it sends no alerts (status.json says why) and everything else runs as before. The Actions
-log is public, so the cloud run logs alert counts only, never item names, prices or rule text. A retired release (RETIRED_TAGS)
+log is public, so the cloud run logs alert counts only, never item names, prices or rule text. Extras (29 Nov 2026): a pack may also
+carry extra files, named in its manifest (pack.json), and one of them may be a hook; when it is there the run calls it every hour
+(extras_hook) and puts its counts in status.json ("extras"). This file knows nothing more about them. A retired release (RETIRED_TAGS)
 is removed by the run when it is still there.
 
 The PC stays the backup: when the cloud has nothing newer than 2.5 hours, the PC reads Blizzard itself exactly as before (and alerts as
@@ -132,6 +134,13 @@ RULES_HOARD = "cloud/hoard"
 RULE_FILES = ("deal_alerts.py", "cloud/hoard/ItemFacts_Data.lua", "cloud/hoard/SuffixStats_Data.lua", "cloud/hoard/SuffixValue.lua",
               "dials.py", "rates/dials.json")          # the dials are rule numbers too: the alerts read them (TSM hold, nugget pushes), so the
                                                        # cloud's notes follow the same numbers as the PC's and the game's, and a moved dial re-sends the pack
+# Extras (29 Nov 2026): on the owner's PC a private module (pack_extras: EXTRA_FILES, HOOK, KEY_FILE; never public) names extra files the
+# pack carries and the one hook the hourly run calls. The pack's manifest (PACK_MANIFEST) lists them for the cloud, which takes out only
+# names that pass extra_name_ok. Without pack_extras (the cloud, the public copy) the pack carries the rule files alone.
+PACK_MANIFEST = "pack.json"                            # {"v": 1, "extras": [names], "hook": name or null}
+MANIFEST_MAX = 64 * 1024
+EXTRA_MAX = 64                                         # at most this many extra files
+EXTRA_NAME = re.compile(r"[a-z0-9_./-]{1,128}")
 RULES_MAX = 8 * 1024 * 1024
 RULES_RETRY = 6 * 3600                                 # the PC tries a failed upload again after this
 try:
@@ -244,14 +253,16 @@ class GitHubReleases:
         return json.loads(body.decode("utf-8")) if body else {}
 
     def get_release(self, tag):
-        """The release with this tag ({id, tag_name, assets: [{id, name, size, updated_at}]}) or None. Every asset, not just the first page."""
+        """The release with this tag ({id, tag_name, assets: [{id, name, size, updated_at, download_count}]}) or None. Every asset, not just
+        the first page. download_count is GitHub's own public count of downloads of that file (0 when GitHub gives none)."""
         rel = self._json("GET", f"/repos/{self.repo}/releases/tags/{urllib.parse.quote(tag)}")
         if not rel:
             return None
         assets, page = [], 1
         while True:
             got = self._json("GET", f"/repos/{self.repo}/releases/{rel['id']}/assets?per_page=100&page={page}") or []
-            assets.extend({"id": a["id"], "name": a["name"], "size": a.get("size", 0), "updated_at": a.get("updated_at", "")} for a in got)
+            assets.extend({"id": a["id"], "name": a["name"], "size": a.get("size", 0), "updated_at": a.get("updated_at", ""),
+                           "download_count": a.get("download_count") if isinstance(a.get("download_count"), int) else 0} for a in got)
             if len(got) < 100:
                 break
             page += 1
@@ -355,13 +366,61 @@ def unpack_state(blob, data_dir, only=STATE_FILES):
 # ---------------------------------------------------------------------------
 # the rules pack: sealed on the PC, opened in the cloud
 
+def pack_extras_list():
+    """(extra file names, hook name or None) from the owner's private pack_extras module; ((), None) where it is not (the cloud)."""
+    if _extras is None:
+        return (), None
+    names = tuple(sorted(set(getattr(_extras, "EXTRA_FILES", ()) or ())))
+    hook = getattr(_extras, "HOOK", None)
+    return names, (hook if hook in names else None)
+
+
+def extra_name_ok(name):
+    """True for a name an extra file may have: relative, only a-z 0-9 _ . / -, no "..", no empty or "." part, not a rule file or the
+    manifest itself. The pack is sealed, but every name is checked anyway before anything is written."""
+    if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name) or name.startswith("/") or name.endswith("/"):
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return name not in RULE_FILES and name != PACK_MANIFEST
+
+
+def read_manifest(data):
+    """(extra names, hook or None) from a pack manifest's bytes. Anything wrong (not json, wrong shape, a bad or repeated name, too
+    many, a hook that is not one of them) gives ((), None): no extras at all, the rules still load. Never raises."""
+    try:
+        doc = json.loads(bytes(data).decode("utf-8"))
+        names = doc.get("extras") if isinstance(doc, dict) and doc.get("v") == 1 else None
+        if not isinstance(names, list) or len(names) > EXTRA_MAX or len(set(map(str, names))) != len(names):
+            return (), None
+        if not all(extra_name_ok(n) for n in names):
+            return (), None
+        hook = doc.get("hook")
+        if hook is not None and (hook not in names or not str(hook).endswith(".py")):
+            return (), None
+        return tuple(names), hook
+    except (ValueError, TypeError, UnicodeDecodeError, AttributeError):
+        return (), None
+
+
 def build_rules_pack(tools_dir=THIS_DIR):
-    """(tar.gz bytes, sha256 hex id) of RULE_FILES under tools_dir. The same files always give the same bytes: sorted names, no times,
-    no owners. Raises OSError when a rule file is missing."""
+    """(tar.gz bytes, sha256 hex id) of RULE_FILES under tools_dir, plus the extra files and the manifest (PACK_MANIFEST) when the
+    private pack_extras module is there (the owner's PC). The same files always give the same bytes: sorted names, no times, no owners.
+    Raises OSError when a rule file or an extra file is missing."""
+    extras, hook = pack_extras_list()
+    files = {rel: (Path(tools_dir) / rel).read_bytes() for rel in RULE_FILES}
+    if extras:
+        bad = [n for n in extras if not extra_name_ok(n)]
+        if bad:
+            raise OSError("an extra file has a name the cloud refuses: " + ", ".join(bad))
+        for rel in extras:
+            files[rel] = (Path(tools_dir) / rel).read_bytes()
+        files[PACK_MANIFEST] = json.dumps({"v": 1, "extras": list(extras), "hook": hook}, sort_keys=True).encode("utf-8")
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for rel in sorted(RULE_FILES):
-            data = (Path(tools_dir) / rel).read_bytes()
+        for rel in sorted(files):
+            data = files[rel]
             info = tarfile.TarInfo(rel)
             info.size, info.mtime, info.mode, info.uid, info.gid, info.uname, info.gname = len(data), 0, 0o644, 0, 0, "", ""
             tar.addfile(info, io.BytesIO(data))
@@ -432,7 +491,8 @@ def rules_step(now, last, data_dir, tools_dir=THIS_DIR, api=None, token_fn=None)
 
 def load_rules(api, rel, env, dest_dir):
     """CLOUD: opens rules.bin with the secret HOARD_MASTER_KEY into dest_dir (a temporary folder outside the data folder: never packed,
-    never uploaded) and loads the alerts module from it. Only RULE_FILES come out of the pack. Returns (module, Hoard tables folder, "")
+    never uploaded) and loads the alerts module from it. Only RULE_FILES come out of the pack, plus the extra files its manifest names
+    (each name checked by extra_name_ok; the manifest is written next to them for extras_hook). Returns (module, Hoard tables folder, "")
     or (None, None, plain reason). Never raises."""
     try:
         import importlib.util
@@ -450,14 +510,23 @@ def load_rules(api, rel, env, dest_dir):
         dest = Path(dest_dir)
         wrote = set()
         with tarfile.open(fileobj=io.BytesIO(gzip.decompress(pack)), mode="r:") as tar:
-            for m in tar.getmembers():
-                if m.name not in RULE_FILES or not m.isfile() or m.size > RULES_MAX or m.name in wrote:
+            members = tar.getmembers()
+            extras, hook = (), None
+            mans = [m for m in members if m.name == PACK_MANIFEST]
+            if len(mans) == 1 and mans[0].isfile() and mans[0].size <= MANIFEST_MAX:
+                f = tar.extractfile(mans[0])
+                extras, hook = read_manifest(f.read() if f is not None else b"")
+            allowed = set(RULE_FILES) | set(extras)
+            for m in members:
+                if m.name not in allowed or not m.isfile() or m.size > RULES_MAX or m.name in wrote:
                     continue                                  # only the named files; no links, folders, "../" or absolute names
                 f = tar.extractfile(m)
                 if f is None:
                     continue
                 _write_bytes(dest / m.name, f.read())
                 wrote.add(m.name)
+        if hook is not None and hook in wrote:
+            _write_bytes(dest / PACK_MANIFEST, json.dumps({"v": 1, "extras": sorted(set(extras) & wrote), "hook": hook}).encode("utf-8"))
         if RULES_MODULE not in wrote:
             return None, None, "the rules pack has no alerts module"
         if str(dest) not in sys.path:
@@ -468,6 +537,26 @@ def load_rules(api, rel, env, dest_dir):
         return mod, dest / RULES_HOARD, ""
     except Exception as exc:  # noqa: BLE001
         return None, None, f"the rules pack could not be loaded ({type(exc).__name__})"
+
+
+def extras_hook(dest_dir):
+    """CLOUD: the hook module of an opened rules pack (the "hook" its manifest names, in dest_dir), or None when the pack has none or it
+    does not load. Public code knows nothing more about the extras than this. Never raises."""
+    try:
+        import importlib.util
+        man = Path(dest_dir) / PACK_MANIFEST
+        if not man.is_file():
+            return None
+        _names, hook = read_manifest(man.read_bytes())
+        p = Path(dest_dir) / hook if hook else None
+        if p is None or not p.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("hoard_cloud_extras", str(p))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod if callable(getattr(mod, "run", None)) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def public_alert_line(text):
@@ -611,11 +700,16 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                 if p.name[:10] >= _day(new_snap - 86400):
                     api.upload(rel, SOLD_ASSET.format(day=p.name[:10]), p.read_bytes())
 
-        # 5. the phone alerts, from the sealed rules pack (load_rules); without the key or the pack: none this hour, the PC sends them
+        # 5. the phone alerts, from the sealed rules pack (load_rules); without the key or the pack: none this hour, the PC sends them.
+        #    The pack is opened once a run whenever the key is there (the extras hook below runs every hour); the alerts only run on a
+        #    new snapshot, as before.
         alerts = dict(status.get("alerts") or {})
-        if got_new:
+        rules = rules_hoard = None
+        rules_why = ""
+        if got_new or mkey is not None:
             rules_tmp = Path(tempfile.mkdtemp(prefix="hoard-rules-"))      # outside work_dir: never packed into the state, never uploaded
             rules, rules_hoard, rules_why = load_rules(api, rel, env, rules_tmp)
+        if got_new:
             if rules is None:
                 alerts.update(ok=False, checked=int(now), why=rules_why)
                 log.append(f"Deal alerts: off this hour ({rules_why})")
@@ -676,6 +770,19 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
             if old:
                 api.delete_release(old)
                 log.append(f"Removed the retired release {tag}")
+
+        # 6d. extras: a pack may carry one hook (its manifest names it); this only calls it. The public page gets counts only.
+        if rules is not None and rules_tmp is not None:
+            hook = extras_hook(rules_tmp)
+            if hook is not None:
+                import crowd_prices as _cp
+                try:
+                    xsum = hook.run(now, api, mkey, bz / B.BLOCK_FILE, _cp.REALM, work / "others", log)
+                except Exception as exc:  # noqa: BLE001 - the public log: the kind of error only
+                    xsum = {"ok": False, "on": 0, "checked": int(now)}
+                    log.append(f"Extras: skipped this hour ({type(exc).__name__})")
+                if isinstance(xsum, dict):                     # the public page: counts only, never a name, a hash or a message
+                    status["extras"] = {"ok": xsum.get("ok") is True, "on": int(xsum.get("on") or 0), "checked": int(now)}
 
         # 7. tidy: sold days and snapshot months the cloud no longer keeps (the PC has its own copies)
         for a in list(rel.get("assets", [])):

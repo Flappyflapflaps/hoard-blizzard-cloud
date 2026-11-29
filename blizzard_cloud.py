@@ -7,27 +7,33 @@ Until now the owner's PC read Blizzard's hourly snapshot of his auction house it
 off, nothing was collected: no price history, no sale counts, no phone alerts. Now a free GitHub robot runs the SAME code once an hour on
 GitHub's computers. It runs in its own small PUBLIC repo, Flappyflapflaps/hoard-blizzard-cloud (CLOUD_REPO), built from these files by
 cloud/make_public_repo.py: public repos get GitHub Actions minutes free and unlimited, and the private repos' free minutes ran out in
-Nov 2026 (the owner, 25 Nov: "we used up all our free minutes"). No addon code goes there; only this collector, the price, alert and TSM
-readers it needs, the public item table and four small Hoard tables:
+Nov 2026 (the owner, 25 Nov: "we used up all our free minutes"). No addon code goes there; only this collector, the price and TSM readers it
+needs, sealed.py, the public item table and one small Hoard table. The deal rules are NOT public (29 Nov 2026): deal_alerts.py and the Hoard
+tables only it reads come as a sealed rules pack (rules.bin, locked with the owner's master key: build_rules_pack, push_rules on the PC,
+load_rules in the cloud with the secret HOARD_MASTER_KEY):
 
     CLOUD (collect, every hour)                               PC (sync, every auto-update run while it is on)
     1. gets back what it knew last hour                       1. reads the cloud's status (one small file)
     2. reads Blizzard's newest snapshot (blizzard_prices)     2. downloads every hourly snapshot it does not have yet (59 days back)
     3. keeps the snapshot whole, and the sold log             3. takes the cloud's sold log days
-    4. sends the phone alerts (deal_alerts, same rules)       4. once the cloud has run a whole day: takes the cloud's figures for Hoard
+    4. sends the phone alerts (from the sealed rules pack)    4. once the cloud has run a whole day: takes the cloud's figures for Hoard
     5. puts it all back for the next hour and for the PC         instead of downloading the snapshot itself
                                                               5. stays quiet on the phone while the cloud sends the alerts
 
 Where it is kept: GitHub "releases" of that public repo, never in git history (a snapshot is ~3 MB with commodities, ~75 MB a day; Blizzard's
 auction data is public anyway):
-    release "blizzard-cloud"            status.json, state.tar.gz (what the robot remembers), alerts-state.json, sold-<day>.json.gz
+    release "blizzard-cloud"            status.json, state.tar.gz (what the robot remembers), alerts.bin (what the alerts remember, sealed with the key), sold-<day>.json.gz,
+                                        rules.bin + rules.id (the sealed rules pack and its fingerprint, sent by the PC's rules_step)
     release "blizzard-snapshots-<month>" one <day>T<HHMM>Z.json.gz per hourly snapshot (as Blizzard sent it, gzip); kept 62 days in the cloud
 Both are marked "pre-release", so nothing that looks for the latest release ever sees them. The PC keeps its own copy for good
 (blizzard_prices.keep_snapshot's 30 GB rule).
 
-The two Blizzard codes and the phone's ntfy topic live ONLY in that repo's GitHub Actions secrets BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET and
-HOARD_NTFY_TOPIC (the owner pastes them once on GitHub's own page; secrets stay locked in a public repo too). They are never written to a
-release, a log or the repo. Without the codes the robot only says "waiting for the Blizzard codes"; without the topic it sends no alerts.
+The two Blizzard codes, the phone's ntfy topic and the master key live ONLY in that repo's GitHub Actions secrets BLIZZARD_CLIENT_ID,
+BLIZZARD_CLIENT_SECRET, HOARD_NTFY_TOPIC and HOARD_MASTER_KEY (the owner pastes them once on GitHub's own page; secrets stay locked in a public
+repo too). They are never written to a release, a log or the repo. Without the codes the robot only says "waiting for the Blizzard codes";
+without the topic, the key or the rules pack it sends no alerts (status.json says why) and everything else runs as before. The Actions
+log is public, so the cloud run logs alert counts only, never item names, prices or rule text. A retired release (RETIRED_TAGS)
+is removed by the run when it is still there.
 
 The PC stays the backup: when the cloud has nothing newer than 2.5 hours, the PC reads Blizzard itself exactly as before (and alerts as
 before), so a GitHub outage loses nothing while the PC is on. The PC reads the public releases with the GitHub sign-in it already uses for
@@ -40,6 +46,7 @@ Rules (tests: tools/tests/test_blizzard_cloud.py):
   * the cloud run never fails loudly: every problem becomes "ok": false and a reason in status.json (a red run every hour would email the owner);
   * the PC side never raises and never fails or marks as stuck an auto-update run; no sign-in or no cloud = nothing changes on the PC;
   * nothing secret is ever uploaded: credentials.json, token.json and alerts/settings.json (the topic) are never put in state.tar.gz;
+    the master key and the opened rules pack are never packed, uploaded or logged;
   * the PC only takes the cloud's figures for the same Blizzard house it uses, and only from a cloud that has run for a whole day;
   * one alert per deal: while the cloud's alerts are live the PC sends none, and the PC learns which listings the cloud already sent.
 
@@ -50,10 +57,12 @@ By hand:  python tools/blizzard_cloud.py --collect   (what the GitHub workflow r
                                                      --others adds every other house; no GitHub API? the public links are used)
 """
 import gzip
+import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -77,7 +86,10 @@ STATE_TAG = "blizzard-cloud"
 SNAP_TAG = "blizzard-snapshots-{month}"                # one release a month: at most 31 x 24 = 744 files (GitHub allows 1,000)
 STATUS_ASSET = "status.json"
 STATE_ASSET = "state.tar.gz"
-ALERTS_ASSET = "alerts-state.json"
+ALERTS_ASSET = "alerts-state.json"                      # the OLD plain file (until 29 Nov 2026); the run removes it, the PC still reads one if it finds it
+ALERTS_SEALED = "alerts.bin"                           # what the cloud's alerts remember (which listings the rules flagged), sealed with derive(K, "alerts/v1")
+ALERTS_LABEL = "alerts/v1"
+ALERTS_STATE = "alerts/state.json"                     # in the run's data folder only: never in state.tar.gz (it shows which auctions the rules flagged)
 SOLD_ASSET = "sold-{day}.json.gz"
 
 HOUSE = 114                                            # EU Normal Horde: the house the owner's PC matched with TSM on 24 Nov 2026 (re-checked weekly)
@@ -86,6 +98,9 @@ CLOUD_SNAP_KEEP_DAYS = 62                              # the PC keeps its own co
 SOLD_KEEP_DAYS = 35                                    # = blizzard_prices.SOLD_KEEP_DAYS
 
 LIVE_FOR = int(2.5 * 3600)                             # the cloud counts as live while its newest snapshot is younger than this
+STALE_ALARM = 3 * 3600                                 # R10 (29 Nov 2026): older than this = the cloud has STOPPED; one desktop warning and one phone
+                                                       # note per outage (watch_outage), one more of each when it is back. Every hour since it
+                                                       # went live (26 Nov 19:52 UTC) had a snapshot, so 3 hours is never a normal gap.
 PROVEN_AFTER = 24 * 3600                               # the PC takes the cloud's figures only after the cloud has run this long
 SYNC_EVERY = 10 * 60                                   # the PC looks at most this often (every auto-update run is 15 minutes)
 SYNC_FAIL_RETRY = 30 * 60
@@ -93,9 +108,39 @@ SYNC_DAYS = 59                                         # snapshots the PC fetche
                                                        # off for up to two months loses no hour (the owner 28 Nov 2026: "Hold data forever"; was 14)
 SYNC_MAX_FILES = 40                                    # snapshot files per PC run (~70 MB), newest first; the rest next run
 STATE_FILES = ("blizzard/prev.json.gz", "blizzard/sales.json", "blizzard/block.lua.txt", "blizzard/index.json",
-               "tsm/region-eu.csv", "tsm/realm-eu-normal-horde.csv", "alerts/state.json", "cloud.json")   # never alerts/settings.json (the topic)
+               "tsm/region-eu.csv", "tsm/realm-eu-normal-horde.csv", "cloud.json")   # never alerts/settings.json (the topic)
 NEVER_UPLOAD = ("credentials.json", "token.json")
 MAX_ASSET = 64 * 1024 * 1024
+
+# The rules pack (29 Nov 2026, build contract section 4): the phone-note rules and the Hoard tables they read are NOT in the
+# public repo. The owner's PC packs them (build_rules_pack), seals them with derive(master key, "rules/v1") (sealed.py) and puts the box
+# on release "blizzard-cloud" (push_rules). The hourly run opens it with the secret HOARD_MASTER_KEY into a temporary folder that is never
+# packed or uploaded (load_rules). No key or no pack = no phone notes from the cloud that hour; everything else runs as before.
+# R10 (29 Nov 2026): which code the cloud runs. status.json carries a fingerprint of the published files (code_hash); the PC compares it
+# with what its own code would publish (local_code_hash, through cloud/make_public_repo.py) and warns once on the desktop when they have
+# differed for CODE_GRACE (watch_code): a fix that never reached the public copy is no longer silent. CODE_FILES = every file
+# make_public_repo publishes except the READMEs and .gitignore (tests/test_blizzard_cloud.py OldCloudCode checks the two lists).
+CODE_FILES = ("blizzard_cloud.py", "blizzard_prices.py", "crowd_prices.py", "other_houses.py", "sealed.py", "recipes/raw_nd/gear_items.csv",
+              "cloud/hoard/SuffixBonus_Data.lua", ".github/workflows/collect.yml")
+CODE_GRACE = 6 * 3600                                  # a merge on the PC gives the hand rebuild of the public copy this long before it warns
+
+RULES_ASSET = "rules.bin"
+RULES_ID_ASSET = "rules.id"
+RULES_LABEL = "rules/v1"
+RULES_MODULE = "deal_alerts.py"
+RULES_HOARD = "cloud/hoard"
+RULE_FILES = ("deal_alerts.py", "cloud/hoard/ItemFacts_Data.lua", "cloud/hoard/SuffixStats_Data.lua", "cloud/hoard/SuffixValue.lua",
+              "dials.py", "rates/dials.json")          # the dials are rule numbers too: the alerts read them (TSM hold, nugget pushes), so the
+                                                       # cloud's notes follow the same numbers as the PC's and the game's, and a moved dial re-sends the pack
+RULES_MAX = 8 * 1024 * 1024
+RULES_RETRY = 6 * 3600                                 # the PC tries a failed upload again after this
+try:
+    import pack_extras as _extras                      # the owner's PC only
+except ImportError:
+    _extras = None
+MASTER_KEY_FILE = Path(_extras.KEY_FILE) if _extras is not None else None   # under tools/data (git-ignored); the PC only. Never printed,
+                                                                             # logged, packed or uploaded (the cloud reads HOARD_MASTER_KEY)
+RETIRED_TAGS = ("hoard-prices",)                       # releases the run removes when they are still there (data it no longer makes)
 
 
 # ---------------------------------------------------------------------------
@@ -308,25 +353,174 @@ def unpack_state(blob, data_dir, only=STATE_FILES):
 
 
 # ---------------------------------------------------------------------------
+# the rules pack: sealed on the PC, opened in the cloud
+
+def build_rules_pack(tools_dir=THIS_DIR):
+    """(tar.gz bytes, sha256 hex id) of RULE_FILES under tools_dir. The same files always give the same bytes: sorted names, no times,
+    no owners. Raises OSError when a rule file is missing."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for rel in sorted(RULE_FILES):
+            data = (Path(tools_dir) / rel).read_bytes()
+            info = tarfile.TarInfo(rel)
+            info.size, info.mtime, info.mode, info.uid, info.gid, info.uname, info.gname = len(data), 0, 0o644, 0, 0, "", ""
+            tar.addfile(info, io.BytesIO(data))
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0, filename="") as gz:
+        gz.write(raw.getvalue())
+    pack = buf.getvalue()
+    return pack, hashlib.sha256(pack).hexdigest()
+
+
+def push_rules(api, key, tools_dir=THIS_DIR):
+    """PC: uploads rules.bin (the pack sealed with derive(key, "rules/v1")) and rules.id to release "blizzard-cloud" when the cloud's
+    rules.id differs from this PC's pack. Returns (one short log line or "", the pack id or None when it did not get there). Never raises."""
+    try:
+        import sealed
+        pack, pid = build_rules_pack(tools_dir)
+        rel = api.get_release(STATE_TAG)
+        if rel is None:
+            rel = api.create_release(STATE_TAG, "Blizzard prices (cloud data, not a version)",
+                                     "Written every hour by the hourly workflow (blizzard_cloud.py). Not an addon release: nothing installs it.")
+        a, b = asset(rel, RULES_ID_ASSET), asset(rel, RULES_ASSET)
+        if a and b:
+            try:
+                if api.download(a).decode("ascii", "replace").strip() == pid:
+                    return "", pid
+            except (ValueError, OSError):
+                pass
+        api.upload(rel, RULES_ASSET, sealed.seal(sealed.derive(key, RULES_LABEL), pack))
+        api.upload(rel, RULES_ID_ASSET, (pid + "\n").encode("ascii"))
+        return f"Rules pack: sealed copy sent to the cloud ({pid[:12]})", pid
+    except Exception as exc:  # noqa: BLE001 - a courtesy: never fails a run
+        return f"Rules pack: not sent ({type(exc).__name__})", None
+
+
+def rules_step(now, last, data_dir, tools_dir=THIS_DIR, api=None, token_fn=None):
+    """PC, every auto-update run: makes the master key file if there is none, and sends the sealed rules pack when it changed since the
+    last copy that got there. Returns (log text, record to remember). Never raises; quick when nothing changed (no network at all)."""
+    last = dict(last) if isinstance(last, dict) else {}
+    rec = dict(last)
+    try:
+        import sealed
+        if MASTER_KEY_FILE is None:
+            return "", rec                                    # not the owner's PC (no pack_extras): no key file to make
+        key = sealed.make_master(Path(data_dir) / MASTER_KEY_FILE)
+        if not key:
+            if last.get("said_key") and now - last["said_key"] < 86400:
+                return "", rec
+            rec["said_key"] = int(now)
+            return f"Rules pack: {Path(data_dir) / MASTER_KEY_FILE} is not a key (64 hex characters); not sent", rec
+        _pack, pid = build_rules_pack(tools_dir)
+        if pid == last.get("id"):
+            return "", rec
+        if last.get("tried_id") == pid and 0 <= now - int(last.get("tried") or 0) < RULES_RETRY:
+            return "", rec
+        rec.update(tried=int(now), tried_id=pid)
+        if api is None:
+            token = (token_fn or git_token)()
+            if not token:
+                return "", rec                                # sync already says once a day that there is no sign-in
+            api = GitHubReleases(token, repo=CLOUD_REPO)
+        text, got = push_rules(api, key, tools_dir)
+        if got:
+            rec["id"] = got
+        return text, rec
+    except Exception as exc:  # noqa: BLE001
+        return f"Rules pack: skipped ({type(exc).__name__})", rec
+
+
+def load_rules(api, rel, env, dest_dir):
+    """CLOUD: opens rules.bin with the secret HOARD_MASTER_KEY into dest_dir (a temporary folder outside the data folder: never packed,
+    never uploaded) and loads the alerts module from it. Only RULE_FILES come out of the pack. Returns (module, Hoard tables folder, "")
+    or (None, None, plain reason). Never raises."""
+    try:
+        import importlib.util
+        import sealed
+        key = sealed.parse_key(env.get("HOARD_MASTER_KEY"))
+        if key is None:
+            return None, None, "no master key (GitHub secret HOARD_MASTER_KEY)"
+        a = asset(rel, RULES_ASSET)
+        if not a:
+            return None, None, "no rules pack yet (the owner's PC sends it)"
+        try:
+            pack = sealed.open(sealed.derive(key, RULES_LABEL), api.download(a))
+        except sealed.BadBox:
+            return None, None, "the rules pack does not open with this key"
+        dest = Path(dest_dir)
+        wrote = set()
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(pack)), mode="r:") as tar:
+            for m in tar.getmembers():
+                if m.name not in RULE_FILES or not m.isfile() or m.size > RULES_MAX or m.name in wrote:
+                    continue                                  # only the named files; no links, folders, "../" or absolute names
+                f = tar.extractfile(m)
+                if f is None:
+                    continue
+                _write_bytes(dest / m.name, f.read())
+                wrote.add(m.name)
+        if RULES_MODULE not in wrote:
+            return None, None, "the rules pack has no alerts module"
+        if str(dest) not in sys.path:
+            sys.path.append(str(dest))
+        spec = importlib.util.spec_from_file_location("hoard_cloud_rules", str(dest / RULES_MODULE))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, dest / RULES_HOARD, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"the rules pack could not be loaded ({type(exc).__name__})"
+
+
+def public_alert_line(text):
+    """The alerts' log text cut down to counts for the PUBLIC Actions log: no item names, prices or rule wording."""
+    out = []
+    for part in str(text or "").split(" | "):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"(Deal|Big ticket) alerts: sent (\d+)", part)
+        n = re.match(r"Deal alerts: none worth a push in this snapshot \((\d+) ", part)
+        k = re.match(r"Deal alerts: skipped \((\w+)", part)
+        if m:
+            out.append(f"{m.group(1)} alerts: sent {m.group(2)}")
+        elif n:
+            out.append(f"Deal alerts: none sent ({n.group(1)} found, all sent before or capped)")
+        elif k:
+            out.append(f"Deal alerts: skipped ({k.group(1)})")
+        elif part.startswith("Deal alerts: skipped"):
+            out.append("Deal alerts: skipped")
+        elif part.startswith("Deal alerts: first push sent"):
+            out.append("Deal alerts: first push sent")
+        else:
+            out.append("Deal alerts: ran")
+    return " | ".join(out)
+
+
+# ---------------------------------------------------------------------------
 # CLOUD: one hourly run (the GitHub workflow)
 
-def _hello(ntfy_topic, http=None):
-    import deal_alerts
-    deal_alerts.send_ntfy(ntfy_topic, "Hoard deal alerts now come from the cloud",
+def _hello(ntfy_topic, http=None, alerts=None):
+    if alerts is None:
+        import deal_alerts as alerts
+    alerts.send_ntfy(ntfy_topic, "Hoard deal alerts now come from the cloud",
                           "Blizzard's hourly auction data is now read on GitHub, so deal alerts keep coming while your PC is off "
                           "(a few a day at most, never 23:00-07:00). Nothing is ever bought for you.", http=http)
 
 
-def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_fetch=None, ntfy_http=None):
-    """One hourly cloud run. Returns (status dict, log lines). Never raises: a problem is written into status.json as ok False + why."""
+def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_fetch=None, ntfy_http=None, retry=False):
+    """One hourly cloud run. Returns (status dict, log lines). Never raises: a problem is written into status.json as ok False + why.
+    retry: the second look of the hour (collect_hour): Blizzard is asked again although the first look was only minutes ago."""
     import blizzard_prices as B
     import crowd_prices
-    import deal_alerts
+    import sealed
+    import tempfile
     log = []
+    mkey = None
     work, data = Path(work_dir), Path(work_dir) / "data"
     bz = data / "blizzard"
     status = {"v": 1, "updated": int(now), "ok": False, "why": ""}
+    status["code"] = code_hash(repo_dir)                     # R10: which code this run is (the PC warns when it is not its own)
     rel = None
+    rules_tmp = None
     try:
         rel = api.get_release(STATE_TAG) or api.create_release(
             STATE_TAG, "Blizzard prices (cloud data, not a version)",
@@ -351,8 +545,21 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
 
         # 1. what the robot knew last hour
         a = asset(rel, STATE_ASSET)
-        if a:
-            unpack_state(api.download(a), data)
+        state_blob = api.download(a) if a else None
+        if state_blob:
+            unpack_state(state_blob, data)
+        # what the alerts remember is public-page data that shows which auctions the rules flagged: it travels sealed (alerts.bin), never
+        # inside state.tar.gz. With the key: the sealed copy, or once, the copy an older run left in the state. Without the key: nothing.
+        mkey = sealed.parse_key(env.get("HOARD_MASTER_KEY"))
+        if mkey is not None:
+            a = asset(rel, ALERTS_SEALED)
+            try:
+                if a:
+                    _write_bytes(data / ALERTS_STATE, sealed.open(sealed.derive(mkey, ALERTS_LABEL), api.download(a)))
+                elif state_blob:
+                    unpack_state(state_blob, data, only=(ALERTS_STATE,))
+            except (sealed.BadBox, OSError, tarfile.TarError):
+                log.append("Deal alerts: what they remembered could not be opened (starting afresh)")
         for day in (_day(now), _day(now - 86400)):
             a = asset(rel, SOLD_ASSET.format(day=day))
             if a:
@@ -363,6 +570,8 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
         last = cloud.get("blizzard") if isinstance(cloud.get("blizzard"), dict) else {}
         if not last.get("house"):
             last = {"house": int(env.get("HOARD_HOUSE") or HOUSE), "matched": int(now)}
+        if retry:
+            last = {k: v for k, v in last.items() if k != "tried"}   # blizzard_prices waits 14 minutes between looks; this one is on purpose
         topic = str(env.get("HOARD_NTFY_TOPIC") or "").strip()
         topic = topic if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", topic) else ""
         settings = {"topic": topic or "hoard-no-topic-set-0000", "on": bool(topic)}   # rebuilt every run from the secret; never packed
@@ -402,33 +611,47 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                 if p.name[:10] >= _day(new_snap - 86400):
                     api.upload(rel, SOLD_ASSET.format(day=p.name[:10]), p.read_bytes())
 
-        # 5. the phone alerts
+        # 5. the phone alerts, from the sealed rules pack (load_rules); without the key or the pack: none this hour, the PC sends them
         alerts = dict(status.get("alerts") or {})
         if got_new:
-            text = deal_alerts.run(now, data_dir=data, hoard_dir=Path(repo_dir) / "cloud" / "hoard", http=ntfy_http)
-            alerts.update(ok=bool(topic) and not text.startswith("Deal alerts: skipped"), checked=int(now),
-                          why="" if topic else "no phone topic (GitHub secret HOARD_NTFY_TOPIC)")
-            if text.startswith("Deal alerts: sent"):
-                alerts["last_sent"] = int(now)
-            if text:
-                log.append(text)
-            if topic and not status.get("hello") and alerts["ok"] and not deal_alerts.quiet_now(now, settings):
+            rules_tmp = Path(tempfile.mkdtemp(prefix="hoard-rules-"))      # outside work_dir: never packed into the state, never uploaded
+            rules, rules_hoard, rules_why = load_rules(api, rel, env, rules_tmp)
+            if rules is None:
+                alerts.update(ok=False, checked=int(now), why=rules_why)
+                log.append(f"Deal alerts: off this hour ({rules_why})")
+            else:
                 try:
-                    _hello(topic, http=ntfy_http)
-                    status["hello"] = int(now)
-                    log.append("Deal alerts: hello push sent (alerts now come from the cloud)")
-                except Exception as exc:  # noqa: BLE001
-                    log.append(f"Deal alerts: hello push failed ({_why(exc)})")
+                    text = rules.run(now, data_dir=data, hoard_dir=rules_hoard, http=ntfy_http,
+                                     gear_csv=Path(repo_dir) / "recipes" / "raw_nd" / "gear_items.csv")
+                except Exception as exc:  # noqa: BLE001 - the rules are private: the public page gets the error's type and nothing else
+                    text = f"Deal alerts: skipped ({type(exc).__name__})"
+                alerts.update(ok=bool(topic) and not text.startswith("Deal alerts: skipped"), checked=int(now),
+                              why="" if topic else "no phone topic (GitHub secret HOARD_NTFY_TOPIC)")
+                if text.startswith("Deal alerts: sent"):
+                    alerts["last_sent"] = int(now)
+                if text:
+                    log.append(public_alert_line(text))                # the Actions log is public: counts only
+                if topic and not status.get("hello") and alerts["ok"] and not rules.quiet_now(now, settings):
+                    try:
+                        _hello(topic, http=ntfy_http, alerts=rules)
+                        status["hello"] = int(now)
+                        log.append("Deal alerts: hello push sent (alerts now come from the cloud)")
+                    except Exception as exc:  # noqa: BLE001
+                        log.append(f"Deal alerts: hello push failed ({type(exc).__name__})")
         status["alerts"] = alerts
 
         # 6. put it all back: the state first, then the status that points at it
         cloud["v"] = 1
         _write_json(data / "cloud.json", cloud)
         api.upload(rel, STATE_ASSET, pack_state(data))
-        st_alerts = _read_json(data / "alerts" / "state.json", {})
-        if got_new and isinstance(st_alerts, dict):
-            api.upload(rel, ALERTS_ASSET, json.dumps({k: st_alerts.get(k) for k in ("sent", "keys", "day", "today")},
-                                                     sort_keys=True).encode("utf-8"))
+        st_alerts = _read_json(data / ALERTS_STATE, {})
+        if mkey is not None and isinstance(st_alerts, dict) and (got_new or not asset(rel, ALERTS_SEALED)):
+            api.upload(rel, ALERTS_SEALED, sealed.seal(sealed.derive(mkey, ALERTS_LABEL),
+                                                       json.dumps(st_alerts, sort_keys=True).encode("utf-8")))
+        a = asset(rel, ALERTS_ASSET)
+        if a:                                                # the old plain copy: gone from the public page for good
+            api.delete_asset(a)
+            rel["assets"] = [x for x in rel.get("assets", []) if x.get("name") != ALERTS_ASSET]
         snaps = [int(t) for t in (status.get("snaps") or []) if isinstance(t, (int, float)) and now - t < 2 * 86400]
         if got_new:
             snaps.append(new_snap)
@@ -447,15 +670,12 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
             status["others"] = osum
             log.extend(olog)
 
-        # 6c. one ready CrowdPrices.lua per house for a friend's PC (friend_prices.py, the owner 28 Nov 2026: "walk him through how to at least get
-        #     the Blizzard data"): public release "hoard-prices", no key or sign-in needed to download. Blizzard's block only, never TSM's.
-        #     ON since the owner said yes (28 Nov 2026, 22:23 UTC). Off: friend_prices.ON = False, or the repo variable HOARD_FRIEND_PRICES=0.
-        import friend_prices
-        if friend_prices.enabled(env):
-            import crowd_prices as _cp
-            flog = []
-            status["friends"] = friend_prices.publish(now, api, friend_prices.collect(bz / B.BLOCK_FILE, _cp.REALM, work / "others"), flog)
-            log.extend(flog)
+        # 6c. retired releases (data the run no longer makes) are removed while they are still there
+        for tag in RETIRED_TAGS:
+            old = api.get_release(tag)
+            if old:
+                api.delete_release(old)
+                log.append(f"Removed the retired release {tag}")
 
         # 7. tidy: sold days and snapshot months the cloud no longer keeps (the PC has its own copies)
         for a in list(rel.get("assets", [])):
@@ -470,13 +690,20 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                 log.append(f"removed the cloud copy of {t[-7:]} (older than {CLOUD_SNAP_KEEP_DAYS} days)")
     except Exception as exc:  # noqa: BLE001 - the robot never goes red: it says why in status.json
         status["ok"] = False
-        status["why"] = f"cloud run failed: {_why(exc)}"
+        status["why"] = f"cloud run failed: {type(exc).__name__}"     # status.json and the Actions log are public: the type, never the message
         log.append(status["why"])
+    if rules_tmp is not None:                                # the opened rules go with the run: nothing of them is left behind
+        while str(rules_tmp) in sys.path:
+            sys.path.remove(str(rules_tmp))
+        for name, mod in list(sys.modules.items()):          # and whatever the rules imported from their own folder (dials)
+            if str(getattr(mod, "__file__", None) or "").startswith(str(rules_tmp)):
+                del sys.modules[name]
+        shutil.rmtree(rules_tmp, ignore_errors=True)
     if rel is not None:
         try:
             api.upload(rel, STATUS_ASSET, json.dumps(status, indent=1, sort_keys=True).encode("utf-8"))
         except Exception as exc:  # noqa: BLE001
-            log.append(f"status not saved: {_why(exc)}")
+            log.append(f"status not saved: {type(exc).__name__}")
     return status, log
 
 
@@ -542,6 +769,93 @@ def _merge_alerts(path, cloud_doc, now):
     return changed
 
 
+def code_hash(folder, files=CODE_FILES):
+    """A short fingerprint of the cloud's code files in folder (line endings ignored, so a Windows checkout gives the same)."""
+    h = hashlib.sha256()
+    for rel in files:
+        try:
+            body = (Path(folder) / rel).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            body = b"\0missing"
+        h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(body).digest())
+    return h.hexdigest()[:16]
+
+
+def local_code_hash(tools_dir=THIS_DIR):
+    """The fingerprint the cloud would show if it were rebuilt from this PC's code now (cloud/make_public_repo.py builds the public copy
+    into a temporary folder), or "" when it cannot be built here (the public copy itself has no make_public_repo.py). Never raises."""
+    try:
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location("hoard_make_public_repo", Path(tools_dir) / "cloud" / "make_public_repo.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory(prefix="hoard-cloud-code-") as d:
+            mod.build(Path(d) / "public")
+            return code_hash(Path(d) / "public")
+    except (Exception, SystemExit):  # noqa: BLE001 - a build the leak check refuses is no fingerprint
+        return ""
+
+
+def watch_code(now, status, rec, local=None):
+    """R10: warn once (a desktop note in rec["due"], no phone) when the cloud's code fingerprint has differed from this PC's for
+    CODE_GRACE. The clock restarts only when the cloud's code changes, so more merges on the PC never push the warning back.
+    No fingerprint in status.json (a cloud from before this change) or none here = nothing. local = this PC's fingerprint (None = work
+    it out)."""
+    cloud = status.get("code") if isinstance(status.get("code"), str) else ""
+    if cloud:
+        local = local_code_hash() if local is None else local
+    if not cloud or not local or local == cloud:
+        rec.pop("code_off", None)
+        return
+    off = dict(rec["code_off"]) if isinstance(rec.get("code_off"), dict) else {}
+    if off.get("cloud") != cloud:
+        off = {"cloud": cloud, "since": int(now)}
+    off["local"] = local
+    if not off.get("told") and now - int(off.get("since") or now) >= CODE_GRACE:
+        due = [n for n in (rec.get("due") or []) if isinstance(n, dict)]
+        due.append(_note("code", "Hoard's cloud runs OLD code",
+                         "The cloud price collector has run older code than your PC for over 6 hours, so the newest fixes to it are not "
+                         "running yet. Tell Claude in the project chat: the cloud copy needs rebuilding.", push=False))
+        rec["due"] = due
+        off["told"] = int(now)
+    rec["code_off"] = off
+
+
+def _note(kind, title, text, push=True, icon="Warning"):
+    return {"k": kind, "title": title, "text": text, "push": bool(push), "icon": icon}
+
+
+def watch_outage(now, status, rec):
+    """R10 (29 Nov 2026): a cloud that stops must be LOUD (the relay stops for good after 3 refused restarts, and the PC only said so in a
+    log line every 6 hours). Changes rec in place: rec["outage"] while the newest snapshot is over STALE_ALARM old, and a note in rec["due"]
+    (shown on the desktop and sent to the phone by auto_update.deliver_notes) once when an outage starts and once when it ends. An outage
+    that ends before its note was shown (night, the Update Now button) says nothing at all."""
+    snap = int(status.get("snap") or 0)
+    if not status.get("since") or not snap:
+        return                                               # a cloud that never had a snapshot is not an outage
+    due = [n for n in (rec.get("due") or []) if isinstance(n, dict)]
+    out = rec.get("outage") if isinstance(rec.get("outage"), dict) else None
+    hours = max(0, int((now - snap) // 3600))
+    if now - snap > STALE_ALARM:
+        if out is None:
+            rec["outage"] = {"since": snap, "began": int(now)}
+            due.append(_note("down", "Hoard cloud prices have STOPPED",
+                             f"The cloud's newest auction snapshot is from {_stamp(snap)} UTC, {hours} hours ago. Phone deal alerts and price "
+                             "history now only come while your PC is on. Tell Claude in the project chat."))
+    elif out is not None:
+        rec.pop("outage", None)
+        if any(n.get("k") == "down" for n in due):
+            due = [n for n in due if n.get("k") != "down"]   # never shown: nobody needs to hear it is over
+        else:
+            due.append(_note("up", "Hoard cloud prices are running again",
+                             f"Newest snapshot {_stamp(snap)} UTC. Phone deal alerts come from the cloud again.", icon="Info"))
+    if due:
+        rec["due"] = due
+    else:
+        rec.pop("due", None)
+
+
 def sync(now, last, bz_last, data_dir, api=None, token_fn=None):
     """The PC's part. last = what the previous call returned; bz_last = the PC's own blizzard_prices record.
     Returns (blizzard record to use instead of bz_last, or None; log text; record to remember). Never raises."""
@@ -575,6 +889,8 @@ def sync(now, last, bz_last, data_dir, api=None, token_fn=None):
             return None, "", rec                             # the cloud has not run yet
         status = json.loads(api.download(a).decode("utf-8"))
         cloud_snap = int(status.get("snap") or 0)
+        watch_outage(now, status, rec)
+        watch_code(now, status, rec)
         pc_house = (bz_last or {}).get("house") if isinstance(bz_last, dict) else None
         same_house = not pc_house or not status.get("house") or int(status["house"]) == int(pc_house)
         live = bool(status.get("ok")) and cloud_snap and 0 <= now - cloud_snap <= LIVE_FOR and same_house
@@ -587,11 +903,21 @@ def sync(now, last, bz_last, data_dir, api=None, token_fn=None):
         marker = data / "alerts" / "cloud.json"
         if (_read_json(marker, {}) or {}).get("until") != until:
             _write_json(marker, {"until": until, "checked": int(now)})
-        aa = asset(rel, ALERTS_ASSET)
+        aa, plain = asset(rel, ALERTS_SEALED), False         # sealed since 29 Nov 2026 (this PC's master key opens it); an older cloud left a plain one
+        if not aa:
+            aa, plain = asset(rel, ALERTS_ASSET), True
         if aa and aa.get("updated_at") != last.get("alerts_at"):
-            doc = json.loads(api.download(aa).decode("utf-8"))
+            raw = api.download(aa)
+            if not plain:
+                import sealed
+                mkey = sealed.read_master(data / MASTER_KEY_FILE) if MASTER_KEY_FILE is not None else None
+                try:
+                    raw = sealed.open(sealed.derive(mkey, ALERTS_LABEL), raw) if mkey else None
+                except sealed.BadBox:
+                    raw = None
+            doc = json.loads(raw.decode("utf-8")) if raw else None
             if isinstance(doc, dict):
-                _merge_alerts(data / "alerts" / "state.json", doc, now)
+                _merge_alerts(data / "alerts" / "state.json", {k: doc.get(k) for k in ("sent", "keys", "day", "today")}, now)
             rec["alerts_at"] = aa.get("updated_at")
 
         if not same_house:
@@ -735,11 +1061,15 @@ def fetch_public(now, out_dir, days=2, get=public_get):
 
 # ---------------------------------------------------------------------------
 # The relay: GitHub's own hourly timer never fired in the public repo (26 Nov 2026: 10 hours, not one scheduled run), so each run
-# starts the next one itself. A run collects, waits until the next :52, starts a fresh run (a workflow's own token may start
-# a workflow_dispatch run) and ends; the fresh run collects at about :53. One relay at a time: a run that sees another run of this
+# starts the next one itself. A run collects, waits until the next :30, starts a fresh run (a workflow's own token may start
+# a workflow_dispatch run) and ends; the fresh run collects at about :31. One relay at a time: a run that sees another run of this
 # workflow waiting or running (a push, the timer if it ever wakes, a hand-started run) leaves the baton to that one.
+# R10 (29 Nov 2026): the run moved from :52 to :30. Blizzard stamps every hourly snapshot :21 to :24 (Last-Modified of all 50 kept
+# snapshots from 26 Nov 19:22 to 28 Nov 20:22 UTC, one every hour, and of the 35 the PC kept before), so :52 left the phone notes
+# about half an hour old. When the :31 look finds nothing new yet, collect_hour looks once more at :40.
 
-CHAIN_MINUTE = 52
+CHAIN_MINUTE = 30
+RETRY_MINUTE = 40
 WORKFLOW_FILE = "collect.yml"
 
 
@@ -749,8 +1079,24 @@ def next_at(now, minute=CHAIN_MINUTE):
     return t if t > now else t + 3600
 
 
+def collect_hour(now, api, env, work, collect_fn=None, sleep=time.sleep, clock=time.time):
+    """The --collect run: collect once; when that was the :31 look and Blizzard had nothing from this hour yet ("not modified"), wait
+    until :40 and look once more (R10). A run started at any other minute (a push, a hand start) looks once. Returns (status, log)."""
+    collect_fn = collect_fn or collect
+    status, log = collect_fn(now, api, env, work)
+    hour = int(now) // 3600 * 3600
+    minute = (int(now) - hour) // 60
+    if CHAIN_MINUTE - 5 <= minute < RETRY_MINUTE and int(status.get("snap") or 0) < hour:
+        wait = hour + RETRY_MINUTE * 60 - clock()
+        if wait > 0:
+            sleep(wait)
+        status, more = collect_fn(clock(), api, env, work, retry=True)
+        log = list(log) + list(more)
+    return status, log
+
+
 def chain(now, env, http=None, sleep=time.sleep, clock=time.time):
-    """Wait for the next :52, then start the next run unless another one is already waiting or running. Never raises."""
+    """Wait for the next :30, then start the next run unless another one is already waiting or running. Never raises."""
     try:
         token = str(env.get("GITHUB_TOKEN") or "")
         repo = str(env.get("GITHUB_REPOSITORY") or CLOUD_REPO)
@@ -785,7 +1131,7 @@ def main(argv=None):
         import tempfile
         api = GitHubReleases(os.environ.get("GITHUB_TOKEN", ""), repo=os.environ.get("GITHUB_REPOSITORY") or CLOUD_REPO)
         work = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "hoard-cloud"
-        status, log = collect(time.time(), api, os.environ, work)
+        status, log = collect_hour(time.time(), api, os.environ, work)
         for line in log:
             print(line)
         print(("OK" if status.get("ok") else "NOT OK") + f": snapshot {_stamp(status.get('snap'))} UTC, house {status.get('house')}"

@@ -1,15 +1,16 @@
 # Blizzard's hourly auction snapshot of one WoW Forever auction house (EU Normal Horde), collected for the owner's Hoard addons
 # while their PC is off. What it does: blizzard_cloud.py (top of the file). Data goes to this repo's pre-releases, never git history.
-# Secrets (Settings > Secrets and variables > Actions): BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET, HOARD_NTFY_TOPIC.
+# Secrets (Settings > Secrets and variables > Actions): BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET, HOARD_NTFY_TOPIC, HOARD_MASTER_KEY
+# (the last one opens the owner's sealed rules pack for the phone notes; without it the notes are simply off).
 # It never goes red: problems are written to status.json in the "blizzard-cloud" release.
 # Each run starts the next one (blizzard_cloud.chain): GitHub's own hourly timer never fired here. The timer stays as a backup.
 name: Blizzard prices (hourly)
 
 on:
   schedule:
-    - cron: "53 * * * *"   # Blizzard publishes at about :23; half an hour later leaves room for GitHub's own delays
+    - cron: "31 * * * *"   # Blizzard stamps each snapshot :21 to :24; a second look at :40 when it is late
   workflow_dispatch: {}
-  push:                    # one run straight after new code arrives, so a change is proven without waiting for :53
+  push:                    # one run straight after new code arrives, so a change is proven without waiting for :31
     branches: [main]
 
 permissions:
@@ -35,6 +36,7 @@ jobs:
           BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
           BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
           HOARD_NTFY_TOPIC: ${{ secrets.HOARD_NTFY_TOPIC }}
+          HOARD_MASTER_KEY: ${{ secrets.HOARD_MASTER_KEY }}
         run: python3 blizzard_cloud.py --collect
       - name: Wait for the next hour and start the next run
         if: always()

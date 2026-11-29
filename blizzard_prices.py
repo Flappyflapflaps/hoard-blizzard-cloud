@@ -785,6 +785,29 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
         rec["tried"] = int(now)
         token = get_token(creds, now, http=http, data_dir=data)
         auth = {"Authorization": "Bearer " + token}
+        # R10 (29 Nov 2026): Blizzard can cancel a token before the time it gave, and the kept one was trusted until 10 minutes before
+        # that. A 401 now drops the kept token and asks once more with a new one; a second 401 in the same run is a real failure.
+        plain_http, renewed, token_dir = http, [], data
+
+        def http(url, headers=None):
+            hdrs = dict(headers or {})
+            while True:
+                if "Authorization" in hdrs:
+                    hdrs["Authorization"] = auth["Authorization"]
+                try:
+                    st, rh, body = plain_http(url, hdrs)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 401 or renewed or "Authorization" not in hdrs:
+                        raise
+                else:
+                    if st != 401 or renewed or "Authorization" not in hdrs:
+                        return st, rh, body
+                renewed.append(int(now))
+                try:
+                    (token_dir / "token.json").unlink()
+                except OSError:
+                    pass
+                auth["Authorization"] = "Bearer " + get_token(creds, now, http=plain_http, data_dir=token_dir)
 
         # 1. which house is the owner's (compared with TSM's file for EU Normal Horde)
         if need_match:

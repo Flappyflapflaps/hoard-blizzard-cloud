@@ -48,7 +48,8 @@ OTHER_SNAP_KEEP_DAYS = 14                              # the comparison needs a 
 SOLD_KEEP_DAYS = 35
 MAX_OTHERS = 16                                        # never more houses than this, whatever a survey finds (Forever EU, 26 Nov 2026: 15 listed)
 SURVEY_V = 2                                           # 2: houses with listings that match no TSM file are kept too (26 Nov: 116, 117)
-HOUSE_FILES = ("prev.json.gz", "sales.json", "block.lua.txt")   # what each house carries from one hour to the next (block: friend_prices.py, 28 Nov 2026)
+LABELS_FILE = "labels.json"                   # {house id: {label, tsm}}, left in the run's folder for the per-house price files
+HOUSE_FILES = ("prev.json.gz", "sales.json", "block.lua.txt")   # what each house carries from one hour to the next (block: the per-house price files, 28 Nov 2026)
 
 
 def _day(t):
@@ -226,9 +227,9 @@ def run(now, api, creds, work_dir, main_house, blizzard_http=None, tsm_fetch=Non
             return summary, log
 
         ids = [h for _l, h, _r in todo]
-        try:   # friend_prices.py (28 Nov 2026): which house is which, for the friends' price files built after this run
+        try:   # which house is which (labels.json, 28 Nov 2026), for the per-house price files built after this run
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / "friend.json").write_text(json.dumps({str(h): {"label": l, "tsm": ((sv.get("houses") or {}).get(l) or {}).get("tsm") or ""}
+            (folder / LABELS_FILE).write_text(json.dumps({str(h): {"label": l, "tsm": ((sv.get("houses") or {}).get(l) or {}).get("tsm") or ""}
                                                           for l, h, _r in todo}, sort_keys=True), encoding="utf-8")
         except (OSError, ValueError, TypeError):
             pass

@@ -95,6 +95,7 @@ SOLD_KEEP_DAYS = 35                                    # days the working folder
 SOLD_KEEP_FOREVER = True                               # ... the owner, 27-28 Nov 2026: "Keep all raw Blizzard data", "Hold data forever". False = deleted
 SOLD_OLD_DIR = "old"
 SOLD_PRICE_HOURS = 48                                  # Hoard is handed what each item / roll sold for over this long (sold_prices)
+SOLD_PRICE_HOURS_3D = 72                               # ... and, over a FIXED 3 days, the best, second best, middle and count (the strategy switch)
 
 
 def sold_hours():
@@ -587,17 +588,24 @@ def _keep_old_day(p, old_dir):
 
 
 def sold_prices(data_dir, now, hours=SOLD_PRICE_HOURS):
-    """{itemKey: [price, sales]} from the sold log (data\\blizzard\\sold): what each item ("2589") and roll ("15192:14307") really went for in the last
+    """{itemKey: [price, sales, best72, n72, mid72, next72]} from the sold log (data\\blizzard\\sold): what each item ("2589") and roll ("15192:14307") really went for in the last
     `hours`. Only a listing that was the cheapest of its key when it went counts (like the tip grader: a dearer one that vanished while a cheaper one
     stayed is more likely a cancel); price = the lower middle of those (two sales: the lower one), per unit. the owner, 26 Nov 2026: "Why did none of them pop
-    up on my sniper?": the evening's five buys were found from these prices, which until now stayed on the PC. Broken rows are skipped; never raises."""
+    up on my sniper?": the evening's five buys were found from these prices, which until now stayed on the PC. Broken rows are skipped; never raises.
+    Entries 3-6 (1 Dec 2026, the strategy switch) are over a FIXED SOLD_PRICE_HOURS_3D (72 h), same filters: the highest price, the count, the lower
+    middle, and the second highest (equal to the highest when two sales share the top price; 0 with one sale, so one lucky top sale can be skipped).
+    A key that sold only in the 72 h window gets [0, 0, ...]: Hoard (Crowd.lua C.BlizzardSold) rejects a row whose price is not a good copper or
+    whose sales are under 1, so entries 1-2 mean exactly what they did. A key that sold only in a `hours` window wider than 72 h gets 0, 0, 0, 0 there.
+    The log is read once, over whichever window is longer."""
     import time as _t
     out = {}
     try:
         folder = Path(data_dir) / SOLD_DIR
         since = int(now) - int(hours * 3600)
-        days = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(since, int(now) + 86400, 86400)}
-        units = {}
+        since3 = int(now) - int(SOLD_PRICE_HOURS_3D * 3600)
+        first = min(since, since3)
+        days = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(first, int(now) + 86400, 86400)}
+        units, units3 = {}, {}
         for day in sorted(days):
             doc = _read_json(folder / f"{day}.json.gz", {})
             rows = doc.get("s") if isinstance(doc, dict) else None
@@ -608,14 +616,19 @@ def sold_prices(data_dir, now, hours=SOLD_PRICE_HOURS):
                     continue
                 unit, gone = _int(r[3], 1), _int(r[5], 0, 1e12)
                 low = _int(r[6], 0) if len(r) > 6 else 0
-                if unit is None or gone is None or gone < since or gone > now + 3600:
+                if unit is None or gone is None or gone < first or gone > now + 3600:
                     continue
                 if low and unit > low * SOLD_PRICE_SLACK:
                     continue
-                units.setdefault(r[1], []).append(unit)
-        for key, xs in units.items():
-            xs.sort()
-            out[key] = [xs[(len(xs) + 1) // 2 - 1], len(xs)]
+                if gone >= since:
+                    units.setdefault(r[1], []).append(unit)
+                if gone >= since3:
+                    units3.setdefault(r[1], []).append(unit)
+        for key in set(units) | set(units3):
+            xs, ys = sorted(units.get(key, ())), sorted(units3.get(key, ()))
+            row = [xs[(len(xs) + 1) // 2 - 1], len(xs)] if xs else [0, 0]
+            row += [ys[-1], len(ys), ys[(len(ys) + 1) // 2 - 1], ys[-2] if len(ys) > 1 else 0] if ys else [0, 0, 0, 0]
+            out[key] = row
     except (OSError, ValueError, TypeError):
         return {}
     return out
@@ -706,13 +719,14 @@ def _num(f):
 BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
-def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS):
+def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
                                    piles = { [itemID] = { copies, unit price } },
-                                   soldHours, sold = { ["itemID"] or ["itemID:suffix"] = { price, sales } } }
-    (copper; perDay -1 = not known yet; piles: Hoard SPEC 240, only when given; sold: what it really went for, sold_prices, only when given)
+                                   soldHours, sold3Hours, sold = { ["itemID"] or ["itemID:suffix"] = { price, sales, best72, n72, mid72, next72 } } }
+    (copper; perDay -1 = not known yet; piles: Hoard SPEC 240, only when given; sold: what it really went for, sold_prices, only when given;
+    a 2-entry sold row is written as 2 entries, and sold3Hours only when some row carries the 72 h figures)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -723,11 +737,14 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     items = sorted((int(k), k) for k in summary if ":" not in k)
     rolls = sorted(((int(k.split(":")[0]), int(k.split(":")[1])), k) for k in summary if ":" in k)
     safe_name = "".join(ch for ch in str(name) if ch.isalnum() or ch in " -")[:40] or "your auction house"
+    safe = sorted((k, v) for k, v in (sold or {}).items() if isinstance(k, str) and all(p.lstrip("-").isdigit() for p in k.split(":"))
+                  and len(k.split(":")) <= 2 and isinstance(v, (list, tuple)) and len(v) in (2, 6))
+    three = f", sold3Hours = {int(sold3_window)}" if any(len(v) == 6 for _k, v in safe) else ""
     out = ["-- Blizzard's own hourly auction-house snapshot for your auction house (tools\\blizzard_prices.py, Hoard SPEC.md section 230)",
            "do",
            f'local B = {{ v = 1, house = {int(house)}, name = "{safe_name}", updated = {int(updated)}, '
            f"hours = {_num(hours)}, count = {len(items)}, items = {{}}, rolls = {{}}{', piles = {}' if piles else ''}"
-           f"{(', soldHours = ' + str(int(sold_window)) + ', sold = {}') if sold else ''} }}",
+           f"{(', soldHours = ' + str(int(sold_window)) + three + ', sold = {}') if sold else ''} }}",
            "local function put(into, rows) for k, v in pairs(rows) do into[k] = v end end"]
 
     def chunks(where, lines):
@@ -740,9 +757,7 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     if piles:
         chunks("piles", [f"[{int(iid)}]={{{int(n)},{int(unit)}}}," for iid, (n, unit) in sorted(piles.items())])
     if sold:
-        safe = sorted((k, v) for k, v in sold.items() if isinstance(k, str) and all(p.lstrip("-").isdigit() for p in k.split(":")) and len(k.split(":")) <= 2
-                      and isinstance(v, (list, tuple)) and len(v) == 2)
-        chunks("sold", [f'["{k}"]={{{int(p)},{int(n)}}},' for k, (p, n) in safe])
+        chunks("sold", [f'["{k}"]={{{",".join(str(int(x)) for x in v)}}},' for k, v in safe])
     out.append('if type(Hoard) == "table" and type(Hoard.CrowdPrices) == "table" then Hoard.CrowdPrices.blizzard = B end')
     out.append("end")
     return "\n".join(out) + "\n"
@@ -923,7 +938,8 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
         rates, hours = per_day(days, new_snap)
         summary = summarize(rows)
         sold_win = sold_hours()                            # (the sold_hours dial, Hoard SPEC 248: 48 unless the loop moved it)
-        sold_for = sold_prices(data, new_snap, sold_win)  # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet)
+        sold_for = sold_prices(data, new_snap, sold_win)  # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet;
+                                                           #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for, sold_window=sold_win))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:

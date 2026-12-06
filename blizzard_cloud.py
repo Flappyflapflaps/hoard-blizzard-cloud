@@ -186,6 +186,25 @@ def _day(t):
     return time.strftime("%Y-%m-%d", time.gmtime(t))
 
 
+def sold_days(now):
+    """Every UTC day (newest first) that the longer of the two sold windows (blizzard_prices.SOLD_PRICE_HOURS_3D, the sold_hours dial) touches:
+    the sold-<day>.json.gz files a run must read back before sold_prices (6 Dec 2026: only two were read, so the 72 h figures held ~36 h)."""
+    import blizzard_prices as B
+    try:
+        hours = max(int(getattr(B, "SOLD_PRICE_HOURS_3D", 72)), int(B.sold_hours()))
+    except Exception:  # noqa: BLE001
+        hours = 72
+    first = _day(int(now) - hours * 3600)
+    out, d = [], 0
+    while True:
+        day = _day(int(now) - d * 86400)
+        if day < first:
+            break
+        out.append(day)
+        d += 1
+    return out
+
+
 def _stamp(t):
     return time.strftime("%d %b %H:%M", time.gmtime(t)) if t else "?"
 
@@ -649,7 +668,7 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                     unpack_state(state_blob, data, only=(ALERTS_STATE,))
             except (sealed.BadBox, OSError, tarfile.TarError):
                 log.append("Deal alerts: what they remembered could not be opened (starting afresh)")
-        for day in (_day(now), _day(now - 86400)):
+        for day in sold_days(now):                          # (6 Dec 2026: every day the 72 h sold window touches, not just two)
             a = asset(rel, SOLD_ASSET.format(day=day))
             if a:
                 _write_bytes(bz / B.SOLD_DIR / f"{day}.json.gz", api.download(a))

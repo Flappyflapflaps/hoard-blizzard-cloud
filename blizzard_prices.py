@@ -41,7 +41,9 @@ Rules (tests: tools/tests/test_blizzard_prices.py):
     counted like any listing, in the figures, the sales, the sold log and the kept snapshot (24 Nov 2026); a failure keeps the rest;
   * every hourly snapshot is also kept whole, gzip, in tools\\data\\blizzard\\snapshots\\<day>\\<HHMM>Z.json.gz (~1.5 MB each, ~40 MB a day):
     price history for the backtest and the tip grader (the owner, 24 Nov 2026: "Do you have all the price history from today? Like each
-    hourly?"). None while the drive has under 20 GB free; over 30 GB the oldest days go first.
+    hourly?"). None while the drive has under 20 GB free; over 30 GB the oldest days go first;
+  * REAL_BUYERS (7 Dec 2026, sold_rows): each roll's sold row also says how many of its 72 h sales were at the floor price of its required
+    level and which prices real buyers paid, and the block carries each level's floor (tools/tests/test_real_buyers.py).
 
 By hand (for a look, writes nothing to the game):  python tools\\blizzard_prices.py --show
 """
@@ -96,6 +98,24 @@ SOLD_KEEP_FOREVER = True                               # ... the owner, 27-28 No
 SOLD_OLD_DIR = "old"
 SOLD_PRICE_HOURS = 48                                  # Hoard is handed what each item / roll sold for over this long (sold_prices)
 SOLD_PRICE_HOURS_3D = 72                               # ... and, over a FIXED 3 days, the best, second best, middle and count (the strategy switch)
+
+# REAL BUYERS (7 Dec 2026; the owner, 14:28 UTC: "I think there's something pretty wrong with the logic that we're using to price things and value things
+# and sell things"; he tapped "Build all three" at 17:03 UTC). The review of that day: every required level of random-suffix gear has one flat FLOOR
+# price where dumped gear is listed and swept up (about 0.88g at required level 41-45, 1.00g at 46-50, 1.75g at 51-55, 2.75g at 56-57; 24-60% of a
+# level's sales sit within 3% of it). Those sales are not players buying to wear, but they drag the 72 h lower middle down to the floor, and Hoard,
+# which got only the middle, could not take the owner's own purchases out of the price either. So each ROLL row of the sold table also carries how many
+# of its 72 h sales were floor sales, how many were buyers, and the buyers' prices (sold_rows); the block carries each level's floor (block_lua).
+# Undo: REAL_BUYERS = False (rows and block byte for byte as before), or delete cloud/hoard/req_levels.csv (the same, quietly).
+REAL_BUYERS = True
+FLOOR_MIN_MARKS = 30                                   # a required level needs this many 72 h sales (every roll of that level) before it has a floor
+FLOOR_BAND = 0.03                                      # the floor = the sold price with the most sales within +-3% of it (ties: the lower price) ...
+FLOOR_MIN_SHARE = 0.20                                 # ... when at least this share of the level's sales are there; else that level has no floor
+FLOOR_MIN_ITEMS = 10                                   # ... and those sales come from at least this many DIFFERENT items. One busy item is not a floor: on 7 Dec
+                                                       # one item with no required level (10504, 111 sales at 1.95g) made a "floor" for level 0 and 16 of its 17
+                                                       # real sales were thrown out; the true walls span 16-30 items each. 1 = any number of items (as first built)
+FLOOR_ZONE = 1.25                                      # a sale at or under floor x this is a FLOOR sale; every other sale is a BUYER sale
+BUYERS_MAX = 12                                        # buyer prices sent per roll: all of them up to this, else an even spread keeping the lowest and highest
+REQ_LEVEL_FILE = THIS_DIR / "cloud" / "hoard" / "req_levels.csv"   # item id -> required level, made from Hoard's ItemFacts_Data.lua (--req-levels)
 
 
 def sold_hours():
@@ -319,6 +339,54 @@ def read_bonus_map(path=None):
             if b is not None and sfx is not None:
                 out[b] = sfx
     _BONUS_CACHE[str(p)] = ((st.st_mtime, st.st_size), dict(out))
+    return out
+
+
+_REQ_CACHE = {}
+REQ_MAX = 100                                          # no WoW Forever item asks for more than level 60: a bigger number is not a level
+
+
+def req_levels_csv(item_facts_text):
+    """The text of cloud/hoard/req_levels.csv from Hoard's ItemFacts_Data.lua: its `items` rows "id class subclass slot req" -> "id,req",
+    one item a line, by id (req -1 = not known: left out). Raises ValueError when the text has no items block."""
+    try:
+        body = item_facts_text.split("items = [[", 1)[1].split("]]", 1)[0]
+    except IndexError:
+        raise ValueError("no items block") from None
+    rows = {}
+    for line in body.splitlines():
+        f = line.split()
+        if len(f) == 5 and all(x.lstrip("-").isdigit() for x in f) and 0 <= int(f[4]) <= REQ_MAX:
+            rows[int(f[0])] = int(f[4])
+    if not rows:
+        raise ValueError("no items")
+    head = "# Required level of every item that can roll a random suffix. Made from Hoard/ItemFacts_Data.lua by: python blizzard_prices.py --req-levels\n"
+    return head + "item,req\n" + "".join(f"{i},{r}\n" for i, r in sorted(rows.items()))
+
+
+def read_req_levels(path=None):
+    """{item id: required level} from cloud/hoard/req_levels.csv (REQ_LEVEL_FILE). Missing or unreadable file, or any line that is not
+    "id,level", = {} (sold_rows then writes the rows as before). Never raises."""
+    p = Path(path or REQ_LEVEL_FILE)
+    try:
+        st = p.stat()
+        hit = _REQ_CACHE.get(str(p))
+        if hit and hit[0] == (st.st_mtime, st.st_size):
+            return dict(hit[1])
+        text = p.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    out = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#") or line == "item,req":
+            continue
+        f = line.split(",")
+        iid = _int(f[0], 1, 1e7) if len(f) == 2 and f[0].isdigit() else None
+        req = _int(f[1], 0, REQ_MAX) if len(f) == 2 and f[1].isdigit() else None
+        if iid is None or req is None:
+            return {}                                  # a broken table is no table: never half a feature
+        out[iid] = req
+    _REQ_CACHE[str(p)] = ((st.st_mtime, st.st_size), dict(out))
     return out
 
 
@@ -596,42 +664,124 @@ def sold_prices(data_dir, now, hours=SOLD_PRICE_HOURS):
     middle, and the second highest (equal to the highest when two sales share the top price; 0 with one sale, so one lucky top sale can be skipped).
     A key that sold only in the 72 h window gets [0, 0, ...]: Hoard (Crowd.lua C.BlizzardSold) rejects a row whose price is not a good copper or
     whose sales are under 1, so entries 1-2 mean exactly what they did. A key that sold only in a `hours` window wider than 72 h gets 0, 0, 0, 0 there.
-    The log is read once, over whichever window is longer."""
-    import time as _t
-    out = {}
+    The log is read once, over whichever window is longer. With REAL_BUYERS, refresh calls sold_rows instead (the same rows, rolls longer)."""
     try:
-        folder = Path(data_dir) / SOLD_DIR
-        since = int(now) - int(hours * 3600)
-        since3 = int(now) - int(SOLD_PRICE_HOURS_3D * 3600)
-        first = min(since, since3)
-        days = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(first, int(now) + 86400, 86400)}
-        units, units3 = {}, {}
-        for day in sorted(days):
-            doc = _read_json(folder / f"{day}.json.gz", {})
-            rows = doc.get("s") if isinstance(doc, dict) else None
-            if not isinstance(rows, list):
-                continue
-            for r in rows:
-                if not isinstance(r, list) or len(r) < 6 or not isinstance(r[1], str):
-                    continue
-                unit, gone = _int(r[3], 1), _int(r[5], 0, 1e12)
-                low = _int(r[6], 0) if len(r) > 6 else 0
-                if unit is None or gone is None or gone < first or gone > now + 3600:
-                    continue
-                if low and unit > low * SOLD_PRICE_SLACK:
-                    continue
-                if gone >= since:
-                    units.setdefault(r[1], []).append(unit)
-                if gone >= since3:
-                    units3.setdefault(r[1], []).append(unit)
-        for key in set(units) | set(units3):
-            xs, ys = sorted(units.get(key, ())), sorted(units3.get(key, ()))
-            row = [xs[(len(xs) + 1) // 2 - 1], len(xs)] if xs else [0, 0]
-            row += [ys[-1], len(ys), ys[(len(ys) + 1) // 2 - 1], ys[-2] if len(ys) > 1 else 0] if ys else [0, 0, 0, 0]
-            out[key] = row
+        return _six_rows(*_sold_marks(data_dir, now, hours))
     except (OSError, ValueError, TypeError):
         return {}
+
+
+def _sold_marks(data_dir, now, hours):
+    """({key: [unit, ...] over `hours`}, {key: [unit, ...] over SOLD_PRICE_HOURS_3D}): the sales sold_prices counts (see there). May raise."""
+    import time as _t
+    folder = Path(data_dir) / SOLD_DIR
+    since = int(now) - int(hours * 3600)
+    since3 = int(now) - int(SOLD_PRICE_HOURS_3D * 3600)
+    first = min(since, since3)
+    days = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(first, int(now) + 86400, 86400)}
+    units, units3 = {}, {}
+    for day in sorted(days):
+        doc = _read_json(folder / f"{day}.json.gz", {})
+        rows = doc.get("s") if isinstance(doc, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for r in rows:
+            if not isinstance(r, list) or len(r) < 6 or not isinstance(r[1], str):
+                continue
+            unit, gone = _int(r[3], 1), _int(r[5], 0, 1e12)
+            low = _int(r[6], 0) if len(r) > 6 else 0
+            if unit is None or gone is None or gone < first or gone > now + 3600:
+                continue
+            if low and unit > low * SOLD_PRICE_SLACK:
+                continue
+            if gone >= since:
+                units.setdefault(r[1], []).append(unit)
+            if gone >= since3:
+                units3.setdefault(r[1], []).append(unit)
+    return units, units3
+
+
+def _six_rows(units, units3):
+    out = {}
+    for key in set(units) | set(units3):
+        xs, ys = sorted(units.get(key, ())), sorted(units3.get(key, ()))
+        row = [xs[(len(xs) + 1) // 2 - 1], len(xs)] if xs else [0, 0]
+        row += [ys[-1], len(ys), ys[(len(ys) + 1) // 2 - 1], ys[-2] if len(ys) > 1 else 0] if ys else [0, 0, 0, 0]
+        out[key] = row
     return out
+
+
+def _roll_item(key):
+    """The item id of a ROLL key ("15192:14307" -> 15192); None for a plain item key or anything else."""
+    parts = key.split(":") if isinstance(key, str) else ()
+    return _int(parts[0], 1, 1e7) if len(parts) == 2 and parts[0].isdigit() else None
+
+
+def level_floors(marks_by_key, req_of):
+    """{required level: floor copper} (REAL_BUYERS). marks_by_key = {key: [unit, ...]}, the 72 h sales sold_prices counts; req_of = {item id: level}.
+    Per required level, the sales of every ROLL of an item of that level are pooled; with at least FLOOR_MIN_MARKS of them, the floor is the sold
+    price with the most sales within +-FLOOR_BAND of it (ties: the lower price), kept only when that is at least FLOOR_MIN_SHARE of the level's sales
+    and the sales in that band come from at least FLOOR_MIN_ITEMS different items (one busy item is not a floor)."""
+    import bisect
+    pools = {}
+    for key, marks in (marks_by_key or {}).items():
+        item = _roll_item(key)
+        req = req_of.get(item)
+        if req is not None:
+            pools.setdefault(req, []).extend((int(u), item) for u in marks if u and u > 0)
+    out = {}
+    for req, pairs in pools.items():
+        if len(pairs) < FLOOR_MIN_MARKS:
+            continue
+        pairs.sort()
+        xs = [u for u, _item in pairs]
+        best_u, best_n = 0, 0
+        for u in sorted(set(xs)):
+            n = bisect.bisect_right(xs, u * (1 + FLOOR_BAND)) - bisect.bisect_left(xs, u * (1 - FLOOR_BAND))
+            if n > best_n:
+                best_u, best_n = u, n
+        if best_n < FLOOR_MIN_SHARE * len(xs) - 1e-9:
+            continue
+        lo, hi = bisect.bisect_left(xs, best_u * (1 - FLOOR_BAND)), bisect.bisect_right(xs, best_u * (1 + FLOOR_BAND))
+        if len({item for _u, item in pairs[lo:hi]}) >= FLOOR_MIN_ITEMS:
+            out[req] = best_u
+    return out
+
+
+def buyer_split(marks, floor):
+    """[nFloor, nBuyers, b1, ..., bk] for one roll's 72 h sales (REAL_BUYERS): a sale at or under floor x FLOOR_ZONE is a floor sale, every other
+    sale (all of them when floor is None or 0) a buyer sale. b = the buyer prices ascending; over BUYERS_MAX of them, BUYERS_MAX evenly spread
+    ones, the lowest and the highest kept (index round(i * (n - 1) / (BUYERS_MAX - 1)), halves up)."""
+    zone = floor * FLOOR_ZONE if floor else None
+    buyers = sorted(int(u) for u in marks if zone is None or u > zone)
+    n = len(buyers)
+    if n > BUYERS_MAX:
+        m = BUYERS_MAX - 1
+        buyers = [buyers[(2 * i * (n - 1) + m) // (2 * m)] for i in range(BUYERS_MAX)]
+    return [len(marks) - n, n] + buyers
+
+
+def sold_rows(data_dir, now, hours=SOLD_PRICE_HOURS, req_of=None):
+    """(rows, floors) for the block (refresh). rows = sold_prices' rows, but with REAL_BUYERS each ROLL key that sold in the 72 h window gets
+    buyer_split's numbers after its 6: { price48, n48, best72, n72, mid72, next72, nFloor72, nBuyers72, b1..bk } (entries 1-6 unchanged; old
+    Hoard versions read only those). floors = level_floors of the same 72 h sales. req_of = {item id: required level}, default read_req_levels().
+    REAL_BUYERS off, or no required-level table: (sold_prices' rows exactly, None). Never raises."""
+    if not REAL_BUYERS:
+        return sold_prices(data_dir, now, hours), None
+    req_of = read_req_levels() if req_of is None else req_of
+    if not req_of:
+        return sold_prices(data_dir, now, hours), None
+    try:
+        units, units3 = _sold_marks(data_dir, now, hours)
+        rows = _six_rows(units, units3)
+        floors = level_floors(units3, req_of)
+        for key, ys in units3.items():
+            iid = _roll_item(key)
+            if iid is not None and ys:
+                rows[key] = rows[key] + buyer_split(ys, floors.get(req_of.get(iid)))
+    except (OSError, ValueError, TypeError):
+        return {}, None
+    return rows, floors
 
 
 def _free_bytes(path):
@@ -719,14 +869,18 @@ def _num(f):
 BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
-def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D):
+def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D,
+              floors=None):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
                                    piles = { [itemID] = { copies, unit price } },
-                                   soldHours, sold3Hours, sold = { ["itemID"] or ["itemID:suffix"] = { price, sales, best72, n72, mid72, next72 } } }
+                                   soldHours, sold3Hours, sold = { ["itemID"] or ["itemID:suffix"] = { price, sales, best72, n72, mid72, next72 } },
+                                   floors = { [required level] = floor copper }, floorZone }
     (copper; perDay -1 = not known yet; piles: Hoard SPEC 240, only when given; sold: what it really went for, sold_prices, only when given;
-    a 2-entry sold row is written as 2 entries, and sold3Hours only when some row carries the 72 h figures)
+    a 2-entry sold row is written as 2 entries, and sold3Hours only when some row carries the 72 h figures; REAL_BUYERS (7 Dec 2026, sold_rows):
+    a roll's row may go on with { ..., nFloor72, nBuyers72, b1..bk }, 8 to 8 + BUYERS_MAX entries, and floors / floorZone are written only
+    when floors is given, even empty: floors=None leaves the text exactly as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -738,13 +892,18 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     rolls = sorted(((int(k.split(":")[0]), int(k.split(":")[1])), k) for k in summary if ":" in k)
     safe_name = "".join(ch for ch in str(name) if ch.isalnum() or ch in " -")[:40] or "your auction house"
     safe = sorted((k, v) for k, v in (sold or {}).items() if isinstance(k, str) and all(p.lstrip("-").isdigit() for p in k.split(":"))
-                  and len(k.split(":")) <= 2 and isinstance(v, (list, tuple)) and len(v) in (2, 6))
-    three = f", sold3Hours = {int(sold3_window)}" if any(len(v) == 6 for _k, v in safe) else ""
+                  and len(k.split(":")) <= 2 and isinstance(v, (list, tuple)) and (len(v) in (2, 6) or 8 <= len(v) <= 8 + BUYERS_MAX))
+    three = f", sold3Hours = {int(sold3_window)}" if any(len(v) >= 6 for _k, v in safe) else ""
+    floor_text = ""
+    if isinstance(floors, dict):
+        good = sorted((int(r), int(c)) for r, c in floors.items() if isinstance(r, int) and not isinstance(r, bool) and 0 <= r <= REQ_MAX
+                      and isinstance(c, (int, float)) and not isinstance(c, bool) and 1 <= c <= MAX_COPPER)
+        floor_text = (", floors = { " + ", ".join(f"[{r}] = {c}" for r, c in good) + f" }}, floorZone = {_num(FLOOR_ZONE)}")
     out = ["-- Blizzard's own hourly auction-house snapshot for your auction house (tools\\blizzard_prices.py, Hoard SPEC.md section 230)",
            "do",
            f'local B = {{ v = 1, house = {int(house)}, name = "{safe_name}", updated = {int(updated)}, '
            f"hours = {_num(hours)}, count = {len(items)}, items = {{}}, rolls = {{}}{', piles = {}' if piles else ''}"
-           f"{(', soldHours = ' + str(int(sold_window)) + three + ', sold = {}') if sold else ''} }}",
+           f"{(', soldHours = ' + str(int(sold_window)) + three + ', sold = {}') if sold else ''}{floor_text} }}",
            "local function put(into, rows) for k, v in pairs(rows) do into[k] = v end end"]
 
     def chunks(where, lines):
@@ -938,9 +1097,11 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
         rates, hours = per_day(days, new_snap)
         summary = summarize(rows)
         sold_win = sold_hours()                            # (the sold_hours dial, Hoard SPEC 248: 48 unless the loop moved it)
-        sold_for = sold_prices(data, new_snap, sold_win)  # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet;
-                                                           #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h)
-        _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for, sold_window=sold_win))
+        sold_for, floors = sold_rows(data, new_snap, sold_win)   # (26 Nov 2026: what each roll really went for; {} when there is no sold log yet;
+                                                                  #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h;
+                                                                  #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
+        _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
+                                                   sold_window=sold_win, floors=floors))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)
@@ -966,6 +1127,11 @@ def block_text(data_dir=None):
 def main(argv=None):
     import time
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--req-levels" in argv:                         # remakes cloud/hoard/req_levels.csv from Hoard's ItemFacts_Data.lua (Hoard next to tools)
+        src = THIS_DIR.parent / "Hoard" / "ItemFacts_Data.lua"
+        _write_atomic(REQ_LEVEL_FILE, req_levels_csv(src.read_text(encoding="utf-8")).encode("ascii"))
+        print(f"{REQ_LEVEL_FILE}: {len(read_req_levels())} items")
+        return 0
     if "--show" not in argv:
         print(__doc__)
         return 0

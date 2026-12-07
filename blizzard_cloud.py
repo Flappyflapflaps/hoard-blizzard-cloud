@@ -123,7 +123,7 @@ MAX_ASSET = 64 * 1024 * 1024
 # differed for CODE_GRACE (watch_code): a fix that never reached the public copy is no longer silent. CODE_FILES = every file
 # make_public_repo publishes except the READMEs and .gitignore (tests/test_blizzard_cloud.py OldCloudCode checks the two lists).
 CODE_FILES = ("blizzard_cloud.py", "blizzard_prices.py", "crowd_prices.py", "other_houses.py", "sealed.py", "recipes/raw_nd/gear_items.csv",
-              "cloud/hoard/SuffixBonus_Data.lua", ".github/workflows/collect.yml")
+              "cloud/hoard/SuffixBonus_Data.lua", "cloud/hoard/req_levels.csv", ".github/workflows/collect.yml")
 CODE_GRACE = 6 * 3600                                  # a merge on the PC gives the hand rebuild of the public copy this long before it warns
 
 RULES_ASSET = "rules.bin"
@@ -698,6 +698,7 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
         # 3. Blizzard's newest snapshot, with the same code as the PC
         B.SNAP_MIN_FREE = 0                                  # GitHub's machine: the snapshot is uploaded and removed straight away
         B.SUFFIX_BONUS_FILE = Path(repo_dir) / "cloud" / "hoard" / "SuffixBonus_Data.lua"
+        B.REQ_LEVEL_FILE = Path(repo_dir) / "cloud" / "hoard" / "req_levels.csv"   # (7 Dec 2026: each level's floor; missing = rows as before)
         brec, btext = B.refresh(now, last, http=blizzard_http, data_dir=bz, tsm_csv=data / "tsm" / "realm-eu-normal-horde.csv")
         cloud["blizzard"] = brec
         if btext:

@@ -383,6 +383,15 @@ def _block(blizzard_dir, timing=True):
             ng = ""
         if ng.startswith("-- Nuggets") and len(ng) < 64 * 1024:
             text = (text + ("" if not text or text.endswith("\n") else "\n") + ng) if text else ng
+        # Hoard SPEC 378 (10 Dec 2026, the owner's second account on PvP Horde): the other servers' prices (extra_houses.py, data\houses), each a loader
+        # the game only calls on an account on that server; a Hoard that does not know Hoard.CrowdHouses never calls them
+        try:
+            import extra_houses
+            xh = extra_houses.block_text(Path(blizzard_dir).parent)
+        except Exception:  # noqa: BLE001
+            xh = ""
+        if text and xh.startswith("-- Other servers") and len(xh) < 24 * 1024 * 1024:
+            text = text + ("" if text.endswith("\n") else "\n") + xh
     return text
 
 

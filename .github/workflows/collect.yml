@@ -8,9 +8,9 @@ name: Blizzard prices (hourly)
 
 on:
   schedule:
-    - cron: "31 * * * *"   # Blizzard stamps each snapshot :21 to :24; a second look at :40 when it is late
+    - cron: "4 * * * *"    # Blizzard stamps each snapshot :02 to :03 (Dec 2026); the relay follows its minute, more looks when it is late
   workflow_dispatch: {}
-  push:                    # one run straight after new code arrives, so a change is proven without waiting for :31
+  push:                    # one run straight after new code arrives, so a change is proven without waiting for the hour
     branches: [main]
 
 permissions:
@@ -24,7 +24,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
         with:

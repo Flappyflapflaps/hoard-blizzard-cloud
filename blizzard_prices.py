@@ -444,6 +444,18 @@ def parse_auctions(doc, bonus_map=None):
 
 BOOK_ON = True                 # off switch: False and the block is exactly as before (Hoard then folds nothing)
 BOOK_MAX_ROWS = 600000         # a snapshot bigger than this many listings is not one (Blizzard's busiest list here: ~380,000)
+BOOK_HOUSES = (114, 113)       # only the houses the owner plays (Normal Horde main, PvP Horde 2nd account): the cloud keeps 16 houses' blocks and
+                               # a book is ~0.5 MB zipped each; other players' copies never fold one (Hoard SPEC 407)
+
+
+def book_for(house, doc):
+    """The book for this house's block, or None (BOOK_ON off, or a house the owner does not play)."""
+    try:
+        if not BOOK_ON or int(house) not in BOOK_HOUSES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return book_rows(doc)
 
 
 def book_rows(doc, bonus_map=None):
@@ -1154,7 +1166,7 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
                                                                   #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h;
                                                                   #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
-                                                   sold_window=sold_win, floors=floors, book=book_rows(doc) if BOOK_ON else None))
+                                                   sold_window=sold_win, floors=floors, book=book_for(house, doc)))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

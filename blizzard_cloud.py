@@ -1188,48 +1188,65 @@ def fetch_public(now, out_dir, days=2, get=public_get):
 
 # ---------------------------------------------------------------------------
 # The relay: GitHub's own hourly timer never fired in the public repo (26 Nov 2026: 10 hours, not one scheduled run), so each run
-# starts the next one itself. A run collects, waits until the next :30, starts a fresh run (a workflow's own token may start
-# a workflow_dispatch run) and ends; the fresh run collects at about :31. One relay at a time: a run that sees another run of this
-# workflow waiting or running (a push, the timer if it ever wakes, a hand-started run) leaves the baton to that one.
-# R10 (29 Nov 2026): the run moved from :52 to :30. Blizzard stamps every hourly snapshot :21 to :24 (Last-Modified of all 50 kept
-# snapshots from 26 Nov 19:22 to 28 Nov 20:22 UTC, one every hour, and of the 35 the PC kept before), so :52 left the phone notes
-# about half an hour old. When the :31 look finds nothing new yet, collect_hour looks once more at :40.
+# starts the next one itself. A run collects, waits until the next look, starts a fresh run (a workflow's own token may start
+# a workflow_dispatch run) and ends; the fresh run collects about a minute later. One relay at a time: a run that sees another run of
+# this workflow waiting or running (a push, the timer if it ever wakes, a hand-started run) leaves the baton to that one.
+# R10 (29 Nov 2026): the run moved from :52 to :30 (Blizzard then stamped every snapshot :21 to :24).
+# Hoard SPEC 407 (18 Dec 2026): Blizzard now stamps each snapshot at :02 to :03 (48 in a row, 16-18 Dec), so a :30 look left the Mac's
+# prices about half an hour old. The look now FOLLOWS Blizzard: LOOK_AFTER seconds after the minute and second of the last snapshot (so
+# a later move of Blizzard's clock is followed within the hour), and when the newest snapshot is overdue the run looks again every
+# RETRY_EVERY seconds, RETRY_LOOKS times.
 
-CHAIN_MINUTE = 30
-RETRY_MINUTE = 40
+LOOK_AFTER = 75                   # the started run begins about 30-60 s after the relay asks: it reads Blizzard about 2 minutes after the stamp
+DEFAULT_LOOK = 3 * 60 + 30        # no snapshot known yet: about :03:30 (Blizzard's minute in mid-December)
+OVERDUE = 50 * 60                 # a snapshot older than this: the next hourly one is due
+RETRY_EVERY = 3 * 60
+RETRY_LOOKS = 3
 WORKFLOW_FILE = "collect.yml"
+LOOK_FILE = "next_look.txt"       # the collect step tells the relay step (same job, same RUNNER_TEMP) the newest snapshot's time
 
 
-def next_at(now, minute=CHAIN_MINUTE):
-    """Unix time of the next hh:<minute> strictly after now."""
-    t = (int(now) // 3600) * 3600 + minute * 60
+def look_offset(snap):
+    """Seconds after the hour for the relay's next look: LOOK_AFTER after the last snapshot's own minute and second; DEFAULT_LOOK without one."""
+    try:
+        snap = int(snap or 0)
+    except (TypeError, ValueError):
+        snap = 0
+    if snap <= 0:
+        return DEFAULT_LOOK
+    return (snap % 3600 + LOOK_AFTER) % 3600
+
+
+def next_at(now, offset=DEFAULT_LOOK):
+    """Unix time of the next hh:mm:ss (offset seconds after an hour) strictly after now."""
+    t = (int(now) // 3600) * 3600 + int(offset)
     return t if t > now else t + 3600
 
 
 def collect_hour(now, api, env, work, collect_fn=None, sleep=time.sleep, clock=time.time):
-    """The --collect run: collect once; when that was the :31 look and Blizzard had nothing from this hour yet ("not modified"), wait
-    until :40 and look once more (R10). A run started at any other minute (a push, a hand start) looks once. Returns (status, log)."""
+    """The --collect run: collect once; while the newest snapshot is overdue (older than OVERDUE: Blizzard's next hourly one has not
+    come yet, "not modified"), look again every RETRY_EVERY seconds, RETRY_LOOKS times at most. Returns (status, log)."""
     collect_fn = collect_fn or collect
     status, log = collect_fn(now, api, env, work)
-    hour = int(now) // 3600 * 3600
-    minute = (int(now) - hour) // 60
-    if CHAIN_MINUTE - 5 <= minute < RETRY_MINUTE and int(status.get("snap") or 0) < hour:
-        wait = hour + RETRY_MINUTE * 60 - clock()
-        if wait > 0:
-            sleep(wait)
+    log = list(log)
+    for _ in range(RETRY_LOOKS):
+        snap = int(status.get("snap") or 0) if isinstance(status, dict) else 0
+        if snap and clock() - snap < OVERDUE:
+            break
+        sleep(RETRY_EVERY)
         status, more = collect_fn(clock(), api, env, work, retry=True)
-        log = list(log) + list(more)
+        log += list(more)
     return status, log
 
 
-def chain(now, env, http=None, sleep=time.sleep, clock=time.time):
-    """Wait for the next :30, then start the next run unless another one is already waiting or running. Never raises."""
+def chain(now, env, http=None, sleep=time.sleep, clock=time.time, snap=None):
+    """Wait for the next look (look_offset(snap)), then start the next run unless another one is already waiting or running. Never raises."""
     try:
         token = str(env.get("GITHUB_TOKEN") or "")
         repo = str(env.get("GITHUB_REPOSITORY") or CLOUD_REPO)
         me = str(env.get("GITHUB_RUN_ID") or "")
         http = http or GitHubReleases._http
-        wait = next_at(now) - clock()
+        wait = next_at(now, look_offset(snap)) - clock()
         if wait > 0:
             sleep(wait)
         hdrs = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Authorization": "Bearer " + token}
@@ -1259,13 +1276,24 @@ def main(argv=None):
         api = GitHubReleases(os.environ.get("GITHUB_TOKEN", ""), repo=os.environ.get("GITHUB_REPOSITORY") or CLOUD_REPO)
         work = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "hoard-cloud"
         status, log = collect_hour(time.time(), api, os.environ, work)
+        try:
+            work.mkdir(parents=True, exist_ok=True)
+            (work / LOOK_FILE).write_text(str(int(status.get("snap") or 0)), encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            pass
         for line in log:
             print(line)
         print(("OK" if status.get("ok") else "NOT OK") + f": snapshot {_stamp(status.get('snap'))} UTC, house {status.get('house')}"
               + (f" ({status['why']})" if status.get("why") else ""))
         return 0                                             # never red: status.json says what went wrong
     if "--chain" in argv:
-        print(chain(time.time(), os.environ))
+        import tempfile
+        snap = None
+        try:
+            snap = int((Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "hoard-cloud" / LOOK_FILE).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            snap = None
+        print(chain(time.time(), os.environ, snap=snap))
         return 0                                             # never red
     if "--status" in argv:
         token = git_token()

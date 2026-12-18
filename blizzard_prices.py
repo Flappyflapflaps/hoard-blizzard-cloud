@@ -434,6 +434,50 @@ def parse_auctions(doc, bonus_map=None):
     return rows
 
 
+# ---------------------------------------------------------------------------
+# the listing book (Hoard SPEC 407, the owner 18 Dec 2026: "rather than scanning the auction house in game ... downloads the freshest auction
+# house data"): every listing of the snapshot, packed small, so Hoard can fill its price book from Blizzard's list at login / reload as if
+# it had run a full scan (Hoard\Scanner.lua Scanner.FoldBook). Per item ("itemID") or roll ("itemID:suffix", the same roll naming as the
+# rows above) one string: the listings with a buyout, cheapest first, "unitxqty" or "unitxqtyxn" (n listings of exactly that unit price and
+# stack). unit = floor(buyout / quantity), as the game's own list gives it (Scanner.ProcessRow); a commodity's unit_price as Blizzard sends it.
+# A bid-only listing (no buyout) is left out, as the full scan leaves it out of the prices.
+
+BOOK_ON = True                 # off switch: False and the block is exactly as before (Hoard then folds nothing)
+BOOK_MAX_ROWS = 600000         # a snapshot bigger than this many listings is not one (Blizzard's busiest list here: ~380,000)
+
+
+def book_rows(doc, bonus_map=None):
+    """{"itemID" | "itemID:suffix": "unitxqty[xn],..."} from Blizzard's answer (auctions + commodities). Never raises; {} for junk."""
+    try:
+        if bonus_map is None:
+            bonus_map = read_bonus_map()
+        groups = {}
+        n = 0
+        lists = [doc.get(k) for k in ("auctions", "commodities")] if isinstance(doc, dict) else []
+        for a in [x for lst in lists if isinstance(lst, list) for x in lst]:
+            n += 1
+            if n > BOOK_MAX_ROWS:
+                return {}
+            if not isinstance(a, dict):
+                continue
+            item = a.get("item") if isinstance(a.get("item"), dict) else {}
+            iid, qty = _int(item.get("id"), 1, 1e7), _int(a.get("quantity", 1), 1, 1e6)
+            if iid is None or qty is None:
+                continue
+            unit = _int(a.get("unit_price"), 1) or 0
+            if not unit:
+                buy = _int(a.get("buyout"), 1) or 0
+                unit = buy // qty if buy else 0
+            if unit <= 0:
+                continue
+            k = _key(iid, _roll_of(item, bonus_map))
+            g = groups.setdefault(k, {})
+            g[(unit, qty)] = g.get((unit, qty), 0) + 1
+        return {k: ",".join(f"{u}x{q}" + (f"x{c}" if c > 1 else "") for (u, q), c in sorted(g.items())) for k, g in groups.items()}
+    except Exception:  # noqa: BLE001 - the book is a courtesy: never stops the figures
+        return {}
+
+
 def _key(iid, rand):
     return f"{iid}:{rand}" if rand else str(iid)
 
@@ -870,7 +914,7 @@ BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
 def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D,
-              floors=None):
+              floors=None, book=None):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
@@ -880,7 +924,9 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     (copper; perDay -1 = not known yet; piles: Hoard SPEC 240, only when given; sold: what it really went for, sold_prices, only when given;
     a 2-entry sold row is written as 2 entries, and sold3Hours only when some row carries the 72 h figures; REAL_BUYERS (7 Dec 2026, sold_rows):
     a roll's row may go on with { ..., nFloor72, nBuyers72, b1..bk }, 8 to 8 + BUYERS_MAX entries, and floors / floorZone are written only
-    when floors is given, even empty: floors=None leaves the text exactly as before)
+    when floors is given, even empty: floors=None leaves the text exactly as before; book (Hoard SPEC 407, book_rows): every listing of the
+    snapshot, packed, as B.book = { v = 1, snap = <updated>, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = "unitxqty[xn],..." } };
+    book=None or empty leaves the text exactly as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -905,6 +951,11 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
            f"hours = {_num(hours)}, count = {len(items)}, items = {{}}, rolls = {{}}{', piles = {}' if piles else ''}"
            f"{(', soldHours = ' + str(int(sold_window)) + three + ', sold = {}') if sold else ''}{floor_text} }}",
            "local function put(into, rows) for k, v in pairs(rows) do into[k] = v end end"]
+    good_book = sorted((k, v) for k, v in (book or {}).items() if isinstance(k, str) and isinstance(v, str) and v
+                       and all(p.isdigit() for p in k.split(":")) and len(k.split(":")) <= 2
+                       and all(ch.isdigit() or ch in "x," for ch in v)) if BOOK_ON else []
+    if good_book:
+        out.append(f"B.book = {{ v = 1, snap = {int(updated)}, count = {len(good_book)}, rows = {{}} }}")
 
     def chunks(where, lines):
         for i in range(0, len(lines), BLOCK_CHUNK):
@@ -915,6 +966,8 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     chunks("rolls", [f'["{iid}:{rand}"]={row(k)},' for (iid, rand), k in rolls])
     if piles:
         chunks("piles", [f"[{int(iid)}]={{{int(n)},{int(unit)}}}," for iid, (n, unit) in sorted(piles.items())])
+    if good_book:
+        chunks("book.rows", [f'["{k}"]="{v}",' for k, v in good_book])
     if sold:
         chunks("sold", [f'["{k}"]={{{",".join(str(int(x)) for x in v)}}},' for k, v in safe])
     out.append('if type(Hoard) == "table" and type(Hoard.CrowdPrices) == "table" then Hoard.CrowdPrices.blizzard = B end')
@@ -1101,7 +1154,7 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
                                                                   #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h;
                                                                   #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
-                                                   sold_window=sold_win, floors=floors))
+                                                   sold_window=sold_win, floors=floors, book=book_rows(doc) if BOOK_ON else None))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

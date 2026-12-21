@@ -117,6 +117,15 @@ FLOOR_ZONE = 1.25                                      # a sale at or under floo
 BUYERS_MAX = 12                                        # buyer prices sent per roll: all of them up to this, else an even spread keeping the lowest and highest
 REQ_LEVEL_FILE = THIS_DIR / "cloud" / "hoard" / "req_levels.csv"   # item id -> required level, made from Hoard's ItemFacts_Data.lua (--req-levels)
 
+# THE WEEK TABLE (21 Dec 2026; the owner approved two new test lanes for bargain gear): their rule values a piece at the MEDIAN of its real sales
+# over the last 7 DAYS (3 or more sales), so the block carries B.week = { ["itemID"] or ["itemID:suffix"] = { median, sales } } (week_rows).
+# Single pieces only: a key with any vanished listing of more than 1 in the window stacks and is left out. Only the main house gets it.
+# Undo: WEEK_ON = False (the block byte for byte as before, and the cloud reads back 3-4 sold days again, not 8).
+WEEK_ON = True
+WEEK_DAYS = 7                                          # the window: sales gone within this many days before the snapshot
+WEEK_MIN_SALES = 3                                     # a key needs this many single sales in the window before it has a row
+WEEK_HOUSES = (114,)                                   # Normal Horde main only: every other house's block is exactly as before
+
 
 def sold_hours():
     """SOLD_PRICE_HOURS, or the dial in rates/dials.json ("pc": {"sold_hours"}, 24 to 96; Hoard SPEC 248) when there is a sound one. Never raises:
@@ -757,6 +766,60 @@ def _sold_marks(data_dir, now, hours):
     return units, units3
 
 
+def week_for(house, data_dir, now):
+    """The week table for this house's block, or None (WEEK_ON off, or not a WEEK_HOUSES house)."""
+    try:
+        if not WEEK_ON or int(house) not in WEEK_HOUSES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return week_rows(data_dir, now)
+
+
+def week_rows(data_dir, now, days=WEEK_DAYS):
+    """{key: [median copper, sales]} over the last `days` days of the sold log (THE WEEK TABLE), for keys with WEEK_MIN_SALES or more.
+    A sale counts as _sold_marks counts one (the same row checks, gone within the window and at most an hour after now, the cheapest of
+    its key when it went x SOLD_PRICE_SLACK) and only when its quantity is 1: a key with ANY valid row of quantity over 1 in the window
+    (cheapest or not: a stack that went, sold or cancelled, says the item stacks) is left out altogether. The sold log does not say
+    whether a listing was a commodity; commodities stack, so the quantity rule is what keeps them out. median = the true median of the
+    prices (an even count: the mean of the two middle ones, rounded down to a whole copper). Never raises; {} on trouble."""
+    import time as _t
+    try:
+        now = int(now)
+        folder = Path(data_dir) / SOLD_DIR
+        since = now - int(days * 86400)
+        names = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(since, now + 86400, 86400)}
+        units, stacks = {}, set()
+        for day in sorted(names):
+            doc = _read_json(folder / f"{day}.json.gz", {})
+            rows = doc.get("s") if isinstance(doc, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                if not isinstance(r, list) or len(r) < 6 or not isinstance(r[1], str):
+                    continue
+                unit, gone, qty = _int(r[3], 1), _int(r[5], 0, 1e12), _int(r[2], 1, 1e6)
+                low = _int(r[6], 0) if len(r) > 6 else 0
+                if unit is None or gone is None or qty is None or gone < since or gone > now + 3600:
+                    continue
+                if qty > 1:
+                    stacks.add(r[1])
+                    continue
+                if low and unit > low * SOLD_PRICE_SLACK:
+                    continue
+                units.setdefault(r[1], []).append(unit)
+        out = {}
+        for key, xs in units.items():
+            if key in stacks or len(xs) < WEEK_MIN_SALES:
+                continue
+            xs.sort()
+            n = len(xs)
+            out[key] = [xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) // 2, n]
+        return out
+    except Exception:  # noqa: BLE001 - the week table is a courtesy: never stops the figures
+        return {}
+
+
 def _six_rows(units, units3):
     out = {}
     for key in set(units) | set(units3):
@@ -926,7 +989,7 @@ BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
 def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D,
-              floors=None, book=None):
+              floors=None, book=None, week=None):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
@@ -938,7 +1001,9 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     a roll's row may go on with { ..., nFloor72, nBuyers72, b1..bk }, 8 to 8 + BUYERS_MAX entries, and floors / floorZone are written only
     when floors is given, even empty: floors=None leaves the text exactly as before; book (Hoard SPEC 407, book_rows): every listing of the
     snapshot, packed, as B.book = { v = 1, snap = <updated>, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = "unitxqty[xn],..." } };
-    book=None or empty leaves the text exactly as before)
+    book=None or empty leaves the text exactly as before; week (THE WEEK TABLE, week_rows): B.week = { v = 1, days = WEEK_DAYS,
+    min = WEEK_MIN_SALES, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = { median, sales } } }; week=None, empty or WEEK_ON
+    off leaves the text exactly as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -968,6 +1033,13 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
                        and all(ch.isdigit() or ch in "x," for ch in v)) if BOOK_ON else []
     if good_book:
         out.append(f"B.book = {{ v = 1, snap = {int(updated)}, count = {len(good_book)}, rows = {{}} }}")
+    good_week = sorted((k, (int(v[0]), int(v[1]))) for k, v in (week or {}).items() if isinstance(k, str) and k
+                       and all(p.lstrip("-").isdigit() for p in k.split(":")) and len(k.split(":")) <= 2
+                       and isinstance(v, (list, tuple)) and len(v) == 2
+                       and all(isinstance(x, int) and not isinstance(x, bool) for x in v)
+                       and 1 <= v[0] <= MAX_COPPER and 1 <= v[1] <= MAX_AUCTIONS) if WEEK_ON and isinstance(week, dict) else []
+    if good_week:
+        out.append(f"B.week = {{ v = 1, days = {int(WEEK_DAYS)}, min = {int(WEEK_MIN_SALES)}, count = {len(good_week)}, rows = {{}} }}")
 
     def chunks(where, lines):
         for i in range(0, len(lines), BLOCK_CHUNK):
@@ -982,6 +1054,8 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
         chunks("book.rows", [f'["{k}"]="{v}",' for k, v in good_book])
     if sold:
         chunks("sold", [f'["{k}"]={{{",".join(str(int(x)) for x in v)}}},' for k, v in safe])
+    if good_week:
+        chunks("week.rows", [f'["{k}"]={{{m},{n}}},' for k, (m, n) in good_week])
     out.append('if type(Hoard) == "table" and type(Hoard.CrowdPrices) == "table" then Hoard.CrowdPrices.blizzard = B end')
     out.append("end")
     return "\n".join(out) + "\n"
@@ -1166,7 +1240,8 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
                                                                   #  1 Dec 2026: + best / count / middle / second best over a fixed 72 h;
                                                                   #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
-                                                   sold_window=sold_win, floors=floors, book=book_for(house, doc)))
+                                                   sold_window=sold_win, floors=floors, book=book_for(house, doc),
+                                                   week=week_for(house, data, new_snap)))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

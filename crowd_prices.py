@@ -358,6 +358,15 @@ def _block(blizzard_dir, timing=True):
             more = ""
         if more.startswith("-- When things sell") and len(more) < 4 * 1024 * 1024:
             text = (text + ("" if not text or text.endswith("\n") else "\n") + more) if text else more
+        # Hoard SPEC 411 (18 Dec 2026, the owner's Drip button): typical units each busy stackable sells per hour of the day (drip_tempo.py,
+        # data\blizzard\tempo.lua.txt); a Hoard that does not know Hoard.CrowdPrices.tempo ignores it
+        try:
+            import drip_tempo
+            tp = drip_tempo.block_text(blizzard_dir)
+        except Exception:  # noqa: BLE001
+            tp = ""
+        if tp.startswith("-- Drip tempo") and len(tp) < 2 * 1024 * 1024:
+            text = (text + ("" if not text or text.endswith("\n") else "\n") + tp) if text else tp
         # Hoard SPEC 247 (26 Nov 2026): how often each grade of buy sold for a profit (rates/confidence.json, rewritten each morning by the tip grader); rides with the best-times block
         try:
             import confidence_rates

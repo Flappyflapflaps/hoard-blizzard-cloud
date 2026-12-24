@@ -125,6 +125,11 @@ WEEK_ON = True
 WEEK_DAYS = 7                                          # the window: sales gone within this many days before the snapshot
 WEEK_MIN_SALES = 3                                     # a key needs this many single sales in the window before it has a row
 WEEK_HOUSES = (114,)                                   # Normal Horde main only: every other house's block is exactly as before
+# 24 Dec 2026 (Hoard SPEC 427): Hoard's 25% price test ends its asks in these coppers so readers can take the lift off again (Hoard's
+# Pricing.LONE_MARKS; a test pins the two together). An even count's mean of the two middle prices lost that mark, so for a ROLL key
+# whose middle pair holds a marked price the week row is the LOWER of the two. False = the plain mean for every key, as before.
+WEEK_KEEP_MARK = True
+WEEK_LONE_MARKS = (77, 67, 57)
 
 
 def sold_hours():
@@ -782,7 +787,8 @@ def week_rows(data_dir, now, days=WEEK_DAYS):
     its key when it went x SOLD_PRICE_SLACK) and only when its quantity is 1: a key with ANY valid row of quantity over 1 in the window
     (cheapest or not: a stack that went, sold or cancelled, says the item stacks) is left out altogether. The sold log does not say
     whether a listing was a commodity; commodities stack, so the quantity rule is what keeps them out. median = the true median of the
-    prices (an even count: the mean of the two middle ones, rounded down to a whole copper). Never raises; {} on trouble."""
+    prices (an even count: the mean of the two middle ones, rounded down to a whole copper; for a roll key whose two middle prices
+    hold one ending in a WEEK_LONE_MARKS copper, the lower of the two: WEEK_KEEP_MARK). Never raises; {} on trouble."""
     import time as _t
     try:
         now = int(now)
@@ -814,7 +820,13 @@ def week_rows(data_dir, now, days=WEEK_DAYS):
                 continue
             xs.sort()
             n = len(xs)
-            out[key] = [xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) // 2, n]
+            if n % 2:
+                mid = xs[n // 2]
+            elif WEEK_KEEP_MARK and ":" in key and (xs[n // 2 - 1] % 100 in WEEK_LONE_MARKS or xs[n // 2] % 100 in WEEK_LONE_MARKS):
+                mid = xs[n // 2 - 1]      # (never the mean of a marked price: the mark would be lost and the lift stay in)
+            else:
+                mid = (xs[n // 2 - 1] + xs[n // 2]) // 2
+            out[key] = [mid, n]
         return out
     except Exception:  # noqa: BLE001 - the week table is a courtesy: never stops the figures
         return {}

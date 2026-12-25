@@ -128,8 +128,9 @@ WEEK_HOUSES = (114,)                                   # Normal Horde main only:
 # 24 Dec 2026 (Hoard SPEC 427): Hoard's 25% price test ends its asks in these coppers so readers can take the lift off again (Hoard's
 # Pricing.LONE_MARKS; a test pins the two together). An even count's mean of the two middle prices lost that mark, so for a ROLL key
 # whose middle pair holds a marked price the week row is the LOWER of the two. False = the plain mean for every key, as before.
+# 25 Dec 2026 (Hoard SPEC 438): the 50% group of that test ends its first ask in 17 copper (Hoard's Pricing.LONE_HIGH.mark), kept the same way.
 WEEK_KEEP_MARK = True
-WEEK_LONE_MARKS = (77, 67, 57)
+WEEK_LONE_MARKS = (77, 67, 57, 17)
 
 
 def sold_hours():

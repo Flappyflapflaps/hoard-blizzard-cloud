@@ -196,7 +196,7 @@ def sold_days(now):
     except Exception:  # noqa: BLE001
         hours = 72
     try:
-        if getattr(B, "WEEK_ON", False):
+        if getattr(B, "WEEK_ON", False) or getattr(B, "PROVEN_ON", False):      # (26 Dec 2026: the proven-buyers table reads the same week)
             hours = max(hours, int(B.WEEK_DAYS) * 24)
     except Exception:  # noqa: BLE001
         pass

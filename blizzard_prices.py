@@ -833,6 +833,99 @@ def week_rows(data_dir, now, days=WEEK_DAYS):
         return {}
 
 
+# THE PROVEN-BUYERS TABLE (26 Dec 2026, Hoard SPEC 447). For the main house the block carries
+# B.proven = { ks = { 6, 8 }, rows = { ["itemID:suffix"] = { 6th highest, 8th highest or 0 } } }: for every roll with 6 or more single
+# sales in the week, the K-th HIGHEST sale price of the last 7 days (the price at least K buyers paid), and ONE figure for the whole
+# market, the dear-price index: each sale of the last 48 h against the middle of the same piece's sales in the 5 days before it.
+# Under 1 = dear pieces are selling under their own recent price. Undo: PROVEN_ON = False (the block byte for byte as before).
+PROVEN_ON = True
+PROVEN_KS = (6, 8)                                     # which K-th highest sales a row carries
+PROVEN_INDEX_HOURS = 48                                # the index looks at sales gone within this long ...
+PROVEN_INDEX_BACK_DAYS = 5                             # ... each against the middle of the same roll's sales in this many days before it ...
+PROVEN_INDEX_MIN_PRIOR = 3                             # ... when there are this many of them ...
+PROVEN_INDEX_MIN_MID = 50000                           # ... and that middle is 5g or more (a dear piece)
+PROVEN_INDEX_MIN_SALES = 30                            # fewer ratios than this: no index
+
+
+def proven_for(house, data_dir, now):
+    """The proven-buyers table for this house's block, or None (PROVEN_ON off, or not a WEEK_HOUSES house)."""
+    try:
+        if not PROVEN_ON or int(house) not in WEEK_HOUSES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return proven_rows(data_dir, now)
+
+
+def _true_median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def proven_rows(data_dir, now, days=WEEK_DAYS):
+    """{"rows": {roll key: [k-th highest copper for each k of PROVEN_KS, 0 when the roll has fewer sales]}, "index": float or None, "indexN": int}
+    over the last `days` days of the sold log (THE PROVEN-BUYERS TABLE). A sale counts exactly as week_rows counts one (the same row checks,
+    gone within the window and at most an hour after now, quantity 1, the cheapest of its key when it went x SOLD_PRICE_SLACK; a key with any
+    valid row of quantity over 1 in the window is left out). ROLL keys only ("itemID:suffix"), with PROVEN_KS[0] or more sales.
+    index: for every counted sale gone within PROVEN_INDEX_HOURS, its price over the true median of the same roll's counted sales gone BEFORE
+    it and no more than PROVEN_INDEX_BACK_DAYS days before it (PROVEN_INDEX_MIN_PRIOR or more of them, that median PROVEN_INDEX_MIN_MID or
+    more); the true median of those ratios, 4 decimals, when there are PROVEN_INDEX_MIN_SALES or more (else None). indexN = how many ratios.
+    Never raises; {"rows": {}, "index": None, "indexN": 0} on trouble."""
+    import time as _t
+    empty = {"rows": {}, "index": None, "indexN": 0}
+    try:
+        now = int(now)
+        folder = Path(data_dir) / SOLD_DIR
+        since = now - int(days * 86400)
+        names = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(since, now + 86400, 86400)}
+        sales, stacks = {}, set()
+        for day in sorted(names):
+            doc = _read_json(folder / f"{day}.json.gz", {})
+            rows = doc.get("s") if isinstance(doc, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                if not isinstance(r, list) or len(r) < 6 or not isinstance(r[1], str):
+                    continue
+                unit, gone, qty = _int(r[3], 1), _int(r[5], 0, 1e12), _int(r[2], 1, 1e6)
+                low = _int(r[6], 0) if len(r) > 6 else 0
+                if unit is None or gone is None or qty is None or gone < since or gone > now + 3600:
+                    continue
+                if qty > 1:
+                    stacks.add(r[1])
+                    continue
+                if low and unit > low * SOLD_PRICE_SLACK:
+                    continue
+                if _roll_item(r[1]) is None:
+                    continue
+                sales.setdefault(r[1], []).append((gone, unit))
+        out, ratios = {}, []
+        k_min = min(PROVEN_KS)
+        recent = now - int(PROVEN_INDEX_HOURS * 3600)
+        back = int(PROVEN_INDEX_BACK_DAYS * 86400)
+        for key, xs in sales.items():
+            if key in stacks:
+                continue
+            if len(xs) >= k_min:
+                high = sorted((u for _g, u in xs), reverse=True)
+                out[key] = [high[k - 1] if len(high) >= k else 0 for k in PROVEN_KS]
+            if len(xs) > PROVEN_INDEX_MIN_PRIOR:
+                xs.sort()
+                for gone, unit in xs:
+                    if gone < recent:
+                        continue
+                    prior = [u for g, u in xs if g < gone and g >= gone - back]
+                    if len(prior) >= PROVEN_INDEX_MIN_PRIOR:
+                        mid = _true_median(prior)
+                        if mid >= PROVEN_INDEX_MIN_MID:
+                            ratios.append(unit / mid)
+        index = round(_true_median(ratios), 4) if len(ratios) >= PROVEN_INDEX_MIN_SALES else None
+        return {"rows": out, "index": index, "indexN": len(ratios)}
+    except Exception:  # noqa: BLE001 - the table is a courtesy: never stops the figures
+        return empty
+
+
 def _six_rows(units, units3):
     out = {}
     for key in set(units) | set(units3):
@@ -1002,7 +1095,7 @@ BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
 def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D,
-              floors=None, book=None, week=None):
+              floors=None, book=None, week=None, proven=None):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
@@ -1016,7 +1109,9 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     snapshot, packed, as B.book = { v = 1, snap = <updated>, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = "unitxqty[xn],..." } };
     book=None or empty leaves the text exactly as before; week (THE WEEK TABLE, week_rows): B.week = { v = 1, days = WEEK_DAYS,
     min = WEEK_MIN_SALES, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = { median, sales } } }; week=None, empty or WEEK_ON
-    off leaves the text exactly as before)
+    off leaves the text exactly as before; proven (THE PROVEN-BUYERS TABLE, proven_rows): B.proven = { v = 1, days = WEEK_DAYS,
+    ks = { PROVEN_KS }, indexHours, index (only when known), indexN, count = <keys>, rows = { ["itemID:suffix"] = { one price per k } } };
+    proven=None, no good row or PROVEN_ON off leaves the text exactly as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -1054,6 +1149,27 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     if good_week:
         out.append(f"B.week = {{ v = 1, days = {int(WEEK_DAYS)}, min = {int(WEEK_MIN_SALES)}, count = {len(good_week)}, rows = {{}} }}")
 
+    good_proven, proven_head = [], ""
+    if PROVEN_ON and isinstance(proven, dict) and isinstance(proven.get("rows"), dict):
+        nk = len(PROVEN_KS)
+        for k, v in proven["rows"].items():
+            if not (isinstance(k, str) and len(k.split(":")) == 2 and all(p.lstrip("-").isdigit() for p in k.split(":"))):
+                continue
+            if not (isinstance(v, (list, tuple)) and len(v) == nk and all(isinstance(x, int) and not isinstance(x, bool) for x in v)):
+                continue
+            if not (1 <= v[0] <= MAX_COPPER and all(0 <= x <= MAX_COPPER for x in v) and all(v[i] >= v[i + 1] for i in range(nk - 1))):
+                continue
+            good_proven.append((k, tuple(int(x) for x in v)))
+        good_proven.sort()
+        if good_proven:
+            idx, idx_n = proven.get("index"), proven.get("indexN")
+            idx_ok = isinstance(idx, float) and idx == idx and 0.1 <= idx <= 10
+            idx_n = int(idx_n) if isinstance(idx_n, int) and not isinstance(idx_n, bool) and 0 <= idx_n <= MAX_AUCTIONS else 0
+            proven_head = (f"B.proven = {{ v = 1, days = {int(WEEK_DAYS)}, ks = {{ {', '.join(str(int(k)) for k in PROVEN_KS)} }}, "
+                           f"indexHours = {int(PROVEN_INDEX_HOURS)}, {('index = ' + f'{idx:.4f}'.rstrip('0').rstrip('.') + ', ') if idx_ok else ''}indexN = {idx_n}, "
+                           f"count = {len(good_proven)}, rows = {{}} }}")
+            out.append(proven_head)
+
     def chunks(where, lines):
         for i in range(0, len(lines), BLOCK_CHUNK):
             out.append(f"put(B.{where}, (function() return {{")
@@ -1069,6 +1185,8 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
         chunks("sold", [f'["{k}"]={{{",".join(str(int(x)) for x in v)}}},' for k, v in safe])
     if good_week:
         chunks("week.rows", [f'["{k}"]={{{m},{n}}},' for k, (m, n) in good_week])
+    if good_proven:
+        chunks("proven.rows", [f'["{k}"]={{{",".join(str(x) for x in v)}}},' for k, v in good_proven])
     out.append('if type(Hoard) == "table" and type(Hoard.CrowdPrices) == "table" then Hoard.CrowdPrices.blizzard = B end')
     out.append("end")
     return "\n".join(out) + "\n"
@@ -1254,7 +1372,7 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
                                                                   #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
                                                    sold_window=sold_win, floors=floors, book=book_for(house, doc),
-                                                   week=week_for(house, data, new_snap)))
+                                                   week=week_for(house, data, new_snap), proven=proven_for(house, data, new_snap)))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

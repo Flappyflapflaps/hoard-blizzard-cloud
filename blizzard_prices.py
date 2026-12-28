@@ -782,6 +782,17 @@ def week_for(house, data_dir, now):
     return week_rows(data_dir, now)
 
 
+def _week_mid(key, xs):
+    """week_rows' median of one key's prices (see there)."""
+    xs = sorted(xs)
+    n = len(xs)
+    if n % 2:
+        return xs[n // 2]
+    if WEEK_KEEP_MARK and ":" in key and (xs[n // 2 - 1] % 100 in WEEK_LONE_MARKS or xs[n // 2] % 100 in WEEK_LONE_MARKS):
+        return xs[n // 2 - 1]      # (never the mean of a marked price: the mark would be lost and the lift stay in)
+    return (xs[n // 2 - 1] + xs[n // 2]) // 2
+
+
 def week_rows(data_dir, now, days=WEEK_DAYS):
     """{key: [median copper, sales]} over the last `days` days of the sold log (THE WEEK TABLE), for keys with WEEK_MIN_SALES or more.
     A sale counts as _sold_marks counts one (the same row checks, gone within the window and at most an hour after now, the cheapest of
@@ -819,15 +830,7 @@ def week_rows(data_dir, now, days=WEEK_DAYS):
         for key, xs in units.items():
             if key in stacks or len(xs) < WEEK_MIN_SALES:
                 continue
-            xs.sort()
-            n = len(xs)
-            if n % 2:
-                mid = xs[n // 2]
-            elif WEEK_KEEP_MARK and ":" in key and (xs[n // 2 - 1] % 100 in WEEK_LONE_MARKS or xs[n // 2] % 100 in WEEK_LONE_MARKS):
-                mid = xs[n // 2 - 1]      # (never the mean of a marked price: the mark would be lost and the lift stay in)
-            else:
-                mid = (xs[n // 2 - 1] + xs[n // 2]) // 2
-            out[key] = [mid, n]
+            out[key] = [_week_mid(key, xs), len(xs)]
         return out
     except Exception:  # noqa: BLE001 - the week table is a courtesy: never stops the figures
         return {}
@@ -934,6 +937,102 @@ def _six_rows(units, units3):
         row += [ys[-1], len(ys), ys[(len(ys) + 1) // 2 - 1], ys[-2] if len(ys) > 1 else 0] if ys else [0, 0, 0, 0]
         out[key] = row
     return out
+
+
+# THE ODD-SALES TABLE (28 Dec 2026, Hoard SPEC 470). For the main house the block carries
+# B.odd = { v = 1, steps = { 4, 5, 6, 8 }, ks = { 6, 8 }, count = { [step] = N }, rows = { [step] = { ["itemID:suffix"] = { mid72, n72, midWeek, nWeek, k6, k8 } } },
+# few = { ["itemID:suffix"] = 1 } }. rows, for each step: rolls whose week holds sales over that many times their own four-week middle, and their
+# figures without those. few: rolls with a short history. No other table changes.
+# Undo: ODD_ON = False (the block byte for byte as before, and the cloud reads back 8 sold days again, not 29).
+ODD_ON = True
+ODD_DAYS = 28                                          # how far back a roll's own usual price looks
+ODD_STEPS = (4, 5, 6, 8)                               # one set of rows per step; the reader picks its own
+ODD_MIN_OLDER = 3                                      # older sales needed
+ODD_MIN_DAYS = 14                                      # fewer sold-log days on disk than this: no table at all
+
+
+def odd_for(house, data_dir, now, floors=None, req_of=None):
+    """The odd-sales table for this house's block, or None (ODD_ON off, or not a WEEK_HOUSES house)."""
+    try:
+        if not ODD_ON or int(house) not in WEEK_HOUSES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return odd_rows(data_dir, now, floors, req_of)
+
+
+def _lower_mid(xs):
+    xs = sorted(xs)
+    return xs[(len(xs) + 1) // 2 - 1]
+
+
+def odd_rows(data_dir, now, floors=None, req_of=None):
+    """{"rows": {step: {roll key: [mid72, n72, midWeek, nWeek, k-th highest of the week per PROVEN_KS]}}, "few": {roll key, ...}} (THE ODD-SALES
+    TABLE; every one of ODD_STEPS has its own rows, holding the rolls with a sale this week over step x usual), or None with under ODD_MIN_DAYS sold-log days on disk or on trouble. ROLL keys only; a sale counts exactly as week_rows counts one, and a key with
+    any valid row of quantity over 1 in the week is left out. usual = the lower middle of the counted sales gone within ODD_DAYS but not within
+    SOLD_PRICE_HOURS_3D. Without the odd ones: mid72 / n72 = the lower middle and count of the 72 h buyer sales (buyer_split's rule, floors =
+    level_floors' answer; all of them when none is a buyer sale), midWeek / nWeek = week_rows' median and count, then the k-th highest (0 = fewer
+    sales than that). A window with nothing left says usual, 0. Never raises."""
+    import time as _t
+    try:
+        now = int(now)
+        folder = Path(data_dir) / SOLD_DIR
+        since, week, recent = now - ODD_DAYS * 86400, now - WEEK_DAYS * 86400, now - int(SOLD_PRICE_HOURS_3D * 3600)
+        names = {_t.strftime("%Y-%m-%d", _t.gmtime(t)) for t in range(since, now + 86400, 86400)}
+        sales, stacks, rolls, held = {}, set(), {}, 0
+        for day in sorted(names):
+            doc = _read_json(folder / f"{day}.json.gz", {})
+            rows = doc.get("s") if isinstance(doc, dict) else None
+            if not isinstance(rows, list):
+                continue
+            held += 1
+            for r in rows:
+                if not isinstance(r, list) or len(r) < 6 or not isinstance(r[1], str):
+                    continue
+                is_roll = rolls.get(r[1])                # (a million rows, some 60,000 keys: each key is looked at once)
+                if is_roll is None:
+                    is_roll = rolls[r[1]] = _roll_item(r[1]) is not None
+                if not is_roll:
+                    continue
+                unit, gone, qty = _int(r[3], 1), _int(r[5], 0, 1e12), _int(r[2], 1, 1e6)
+                low = _int(r[6], 0) if len(r) > 6 else 0
+                if unit is None or gone is None or qty is None or gone < since or gone > now + 3600:
+                    continue
+                if qty > 1:
+                    if gone >= week:
+                        stacks.add(r[1])
+                    continue
+                if low and unit > low * SOLD_PRICE_SLACK:
+                    continue
+                sales.setdefault(r[1], []).append((gone, unit))
+        if held < ODD_MIN_DAYS:
+            return None
+        out, few = {step: {} for step in ODD_STEPS}, set()
+        for key, xs in sales.items():
+            wk = [(g, u) for g, u in xs if g >= week]
+            if not wk or key in stacks:
+                continue
+            older = [u for g, u in xs if g < recent]
+            if len(older) < ODD_MIN_OLDER:
+                few.add(key)
+                continue
+            usual = _lower_mid(older)
+            top = max(u for _g, u in wk)
+            floor = (floors or {}).get((req_of or {}).get(_roll_item(key)))
+            for step in ODD_STEPS:
+                line = usual * step
+                if top <= line:
+                    continue
+                left = [u for _g, u in wk if u <= line]
+                left3 = [u for g, u in wk if g >= recent and u <= line]
+                buyers = [u for u in left3 if u > floor * FLOOR_ZONE] if floor else left3
+                pay = buyers or left3
+                high = sorted(left, reverse=True)
+                row = [_lower_mid(pay) if pay else usual, len(pay), _week_mid(key, left) if left else usual, len(left)]
+                out[step][key] = row + [high[k - 1] if len(high) >= k else 0 for k in PROVEN_KS]
+        return {"rows": out, "few": few}
+    except Exception:  # noqa: BLE001 - the table is a courtesy: never stops the figures
+        return None
 
 
 def _roll_item(key):
@@ -1095,7 +1194,7 @@ BLOCK_CHUNK = 4000          # rows per little Lua function (see block_lua)
 
 
 def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None, sold_window=SOLD_PRICE_HOURS, sold3_window=SOLD_PRICE_HOURS_3D,
-              floors=None, book=None, week=None, proven=None):
+              floors=None, book=None, week=None, proven=None, odd=None):
     """The text crowd_prices.py appends to Hoard\\CrowdPrices.lua (numbers and fixed words only):
     Hoard.CrowdPrices.blizzard = { house, name, updated, hours, count, items = { [itemID] = { lowest, usual, listed, perDay } },
                                    rolls = { ["itemID:suffix"] = { lowest, usual, listed, perDay } },
@@ -1111,7 +1210,8 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     min = WEEK_MIN_SALES, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = { median, sales } } }; week=None, empty or WEEK_ON
     off leaves the text exactly as before; proven (THE PROVEN-BUYERS TABLE, proven_rows): B.proven = { v = 1, days = WEEK_DAYS,
     ks = { PROVEN_KS }, indexHours, index (only when known), indexN, count = <keys>, rows = { ["itemID:suffix"] = { one price per k } } };
-    proven=None, no good row or PROVEN_ON off leaves the text exactly as before)
+    proven=None, no good row or PROVEN_ON off leaves the text exactly as before; odd (THE ODD-SALES TABLE, odd_rows): B.odd = { v = 1, steps, ks,
+    count = { [step] = <keys> }, rows = { [step] = { ["itemID:suffix"] = { six whole numbers } } }, few = { ["itemID:suffix"] = 1 } }; odd=None or ODD_ON off: as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -1169,6 +1269,18 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
                            f"indexHours = {int(PROVEN_INDEX_HOURS)}, {('index = ' + f'{idx:.4f}'.rstrip('0').rstrip('.') + ', ') if idx_ok else ''}indexN = {idx_n}, "
                            f"count = {len(good_proven)}, rows = {{}} }}")
             out.append(proven_head)
+    good_odd, good_few = {}, []
+    if ODD_ON and isinstance(odd, dict) and isinstance(odd.get("rows"), dict):
+        def roll(k):
+            return isinstance(k, str) and len(k.split(":")) == 2 and all(p.lstrip("-").isdigit() for p in k.split(":"))
+        def good(v):
+            return (isinstance(v, (list, tuple)) and len(v) == 4 + len(PROVEN_KS)
+                    and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= MAX_COPPER for x in v) and v[0] >= 1 and v[2] >= 1)
+        good_odd = {int(step): sorted((k, tuple(v)) for k, v in (odd["rows"].get(step) or {}).items() if roll(k) and good(v)) for step in ODD_STEPS}
+        good_few = sorted(k for k in odd.get("few") or () if roll(k))
+        out.append(f"B.odd = {{ v = 1, steps = {{ {', '.join(str(step) for step in good_odd)} }}, ks = {{ {', '.join(str(int(k)) for k in PROVEN_KS)} }}, "
+                   f"count = {{ {', '.join(f'[{step}] = {len(rows)}' for step, rows in good_odd.items())} }}, "
+                   f"rows = {{ {', '.join(f'[{step}] = {{}}' for step in good_odd)} }}, few = {{}} }}")
 
     def chunks(where, lines):
         for i in range(0, len(lines), BLOCK_CHUNK):
@@ -1187,6 +1299,10 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
         chunks("week.rows", [f'["{k}"]={{{m},{n}}},' for k, (m, n) in good_week])
     if good_proven:
         chunks("proven.rows", [f'["{k}"]={{{",".join(str(x) for x in v)}}},' for k, v in good_proven])
+    for step, rows in good_odd.items():
+        chunks(f"odd.rows[{step}]", [f'["{k}"]={{{",".join(str(x) for x in v)}}},' for k, v in rows])
+    if good_few:
+        chunks("odd.few", [f'["{k}"]=1,' for k in good_few])
     out.append('if type(Hoard) == "table" and type(Hoard.CrowdPrices) == "table" then Hoard.CrowdPrices.blizzard = B end')
     out.append("end")
     return "\n".join(out) + "\n"
@@ -1372,7 +1488,8 @@ def refresh(now, last=None, http=None, data_dir=None, tsm_csv=None, region=REGIO
                                                                   #  7 Dec 2026, REAL_BUYERS: + floor / buyer split per roll and the floors)
         _write_atomic(data / BLOCK_FILE, block_lua(house, _house_name(region), new_snap, summary, rates, hours, piles=piles(rows), sold=sold_for,
                                                    sold_window=sold_win, floors=floors, book=book_for(house, doc),
-                                                   week=week_for(house, data, new_snap), proven=proven_for(house, data, new_snap)))
+                                                   week=week_for(house, data, new_snap), proven=proven_for(house, data, new_snap),
+                                                   odd=odd_for(house, data, new_snap, floors, read_req_levels())))
         rec.update(snap=new_snap, lastmod=rh.get("last-modified") or "", count=len(rows))
         try:
             kept = "; " + keep_snapshot(data, new_snap, body)

@@ -186,7 +186,7 @@ def _day(t):
     return time.strftime("%Y-%m-%d", time.gmtime(t))
 
 
-def sold_days(now):
+def sold_days(now, odd=True):
     """Every UTC day (newest first) that the longest sold window (blizzard_prices.SOLD_PRICE_HOURS_3D, the sold_hours dial, and with WEEK_ON
     the week table's WEEK_DAYS) touches: the sold-<day>.json.gz files a run must read back before sold_prices / week_rows (6 Dec 2026: only
     two were read, so the 72 h figures held ~36 h; 21 Dec 2026: 8 days for the week table)."""
@@ -198,6 +198,8 @@ def sold_days(now):
     try:
         if getattr(B, "WEEK_ON", False) or getattr(B, "PROVEN_ON", False):      # (26 Dec 2026: the proven-buyers table reads the same week)
             hours = max(hours, int(B.WEEK_DAYS) * 24)
+        if odd and getattr(B, "ODD_ON", False):                                 # (28 Dec 2026: the odd-sales table looks back four weeks)
+            hours = max(hours, int(B.ODD_DAYS) * 24)
     except Exception:  # noqa: BLE001
         pass
     first = _day(int(now) - hours * 3600)
@@ -674,10 +676,21 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                     unpack_state(state_blob, data, only=(ALERTS_STATE,))
             except (sealed.BadBox, OSError, tarfile.TarError):
                 log.append("Deal alerts: what they remembered could not be opened (starting afresh)")
+        must = set(sold_days(now, odd=False))               # (28 Dec 2026: only the days the older tables need may stop a run; one of the three weeks before them may not)
+        lost = 0
         for day in sold_days(now):                          # (6 Dec 2026: every day the 72 h sold window touches, not just two; 21 Dec: the week's 8)
             a = asset(rel, SOLD_ASSET.format(day=day))
-            if a:
-                _write_bytes(bz / B.SOLD_DIR / f"{day}.json.gz", api.download(a))
+            if not a or (lost >= 2 and day not in must):    # (two that would not come: the network is having a bad hour, the rest are not waited for)
+                continue
+            try:
+                blob = api.download(a)
+            except Exception as exc:  # noqa: BLE001
+                if day in must:
+                    raise
+                lost += 1
+                log.append(f"The sold list of {day} could not be read back ({type(exc).__name__}): the older sales are a little short this run")
+                continue
+            _write_bytes(bz / B.SOLD_DIR / f"{day}.json.gz", blob)
         cloud = _read_json(data / "cloud.json", {})
         cloud = cloud if isinstance(cloud, dict) else {}
         B.save_credentials(cid, sec, bz)                     # this run's temporary folder only; never packed (NEVER_UPLOAD)

@@ -23,6 +23,7 @@ load_rules in the cloud with the secret HOARD_MASTER_KEY):
 Where it is kept: GitHub "releases" of that public repo, never in git history (a snapshot is ~3 MB with commodities, ~75 MB a day; Blizzard's
 auction data is public anyway):
     release "blizzard-cloud"            status.json, state.tar.gz (what the robot remembers), alerts.bin (what the alerts remember, sealed with the key), sold-<day>.json.gz,
+                                        tsm.bin (TSM's two price files, sealed with the key: not ours to hand out),
                                         rules.bin + rules.id (the sealed rules pack and its fingerprint, sent by the PC's rules_step)
     release "blizzard-snapshots-<month>" one <day>T<HHMM>Z.json.gz per hourly snapshot (as Blizzard sent it, gzip); kept 62 days in the cloud
 Both are marked "pre-release", so nothing that looks for the latest release ever sees them. The PC keeps its own copy for good
@@ -93,6 +94,9 @@ ALERTS_SEALED = "alerts.bin"                           # what the cloud's alerts
 ALERTS_LABEL = "alerts/v1"
 ALERTS_STATE = "alerts/state.json"                     # in the run's data folder only: never in state.tar.gz (it shows which auctions the rules flagged)
 SOLD_ASSET = "sold-{day}.json.gz"
+TSM_SEALED = "tsm.bin"                                 # the run's own copy of TSM's two price files (TSM_FILES), sealed with derive(K, "tsm/v1")
+TSM_LABEL = "tsm/v1"
+SEAL_TSM = True                                        # False = the two files travel inside state.tar.gz again, as until 29 Dec 2026
 
 HOUSE = 114                                            # EU Normal Horde: the house the owner's PC matched with TSM on 24 Nov 2026 (re-checked weekly)
 # the phone's ntfy topic comes ONLY from the robot's secret HOARD_NTFY_TOPIC (never in code or a release: anyone with it could read the pushes)
@@ -110,7 +114,10 @@ SYNC_DAYS = 59                                         # snapshots the PC fetche
                                                        # off for up to two months loses no hour (the owner 28 Nov 2026: "Hold data forever"; was 14)
 SYNC_MAX_FILES = 40                                    # snapshot files per PC run (~70 MB), newest first; the rest next run
 STATE_FILES = ("blizzard/prev.json.gz", "blizzard/sales.json", "blizzard/block.lua.txt", "blizzard/index.json",
-               "tsm/region-eu.csv", "tsm/realm-eu-normal-horde.csv", "cloud.json")   # never alerts/settings.json (the topic)
+               "cloud.json")                           # never alerts/settings.json (the topic)
+# TSM's price files are TSM's to publish, not ours (29 Dec 2026): the public state no longer carries them. The run still needs its last copy, because
+# "only if changed" (each file at most once per update, TSM's own rule) can only be asked by someone who still holds the file: so it is kept sealed.
+TSM_FILES = ("tsm/region-eu.csv", "tsm/realm-eu-normal-horde.csv")
 NEVER_UPLOAD = ("credentials.json", "token.json")
 MAX_ASSET = 64 * 1024 * 1024
 
@@ -359,11 +366,14 @@ def asset(rel, name):
 # ---------------------------------------------------------------------------
 # the state the cloud carries from one hour to the next
 
-def pack_state(data_dir):
-    """state.tar.gz bytes of STATE_FILES under data_dir (missing ones left out; credentials and the sign-in token never)."""
+def pack_state(data_dir, names=None):
+    """tar.gz bytes of the named files under data_dir (None = what the public state.tar.gz carries: STATE_FILES, and TSM_FILES only while
+    SEAL_TSM is off). Missing ones are left out; credentials and the sign-in token never go in."""
+    if names is None:
+        names = STATE_FILES if SEAL_TSM else STATE_FILES + TSM_FILES
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
-        for rel in STATE_FILES:
+        for rel in names:
             p = Path(data_dir) / rel
             if p.name in NEVER_UPLOAD or not p.is_file():
                 continue
@@ -388,6 +398,11 @@ def unpack_state(blob, data_dir, only=STATE_FILES):
             _write_bytes(Path(data_dir) / m.name, f.read())
             wrote.append(m.name)
     return wrote
+
+
+def tsm_bytes(data_dir):
+    """{name: bytes} of TSM_FILES as they are under data_dir (missing ones left out)."""
+    return {rel: (Path(data_dir) / rel).read_bytes() for rel in TSM_FILES if (Path(data_dir) / rel).is_file()}
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +691,15 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
                     unpack_state(state_blob, data, only=(ALERTS_STATE,))
             except (sealed.BadBox, OSError, tarfile.TarError):
                 log.append("Deal alerts: what they remembered could not be opened (starting afresh)")
+        # TSM's two files: a copy inside the state (an older run's, or SEAL_TSM off) is always the newest there is, else the sealed one. A box
+        # that will not open is not fatal: the files are simply fetched from TSM again.
+        tsm_box, tsm_had = asset(rel, TSM_SEALED), None      # tsm_had = what the sealed copy holds, so it is only sent again when that changed
+        if not (state_blob and unpack_state(state_blob, data, only=TSM_FILES)) and tsm_box and mkey is not None:
+            try:
+                unpack_state(sealed.open(sealed.derive(mkey, TSM_LABEL), api.download(tsm_box)), data, only=TSM_FILES)
+                tsm_had = tsm_bytes(data)
+            except Exception as exc:  # noqa: BLE001
+                log.append(f"TSM prices: the kept copy could not be opened ({type(exc).__name__}), fetched again")
         must = set(sold_days(now, odd=False))               # (28 Dec 2026: only the days the older tables need may stop a run; one of the three weeks before them may not)
         lost = 0
         for day in sold_days(now):                          # (6 Dec 2026: every day the 72 h sold window touches, not just two; 21 Dec: the week's 8)
@@ -709,8 +733,14 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
         # 2. TSM's files (the house check and the alerts use them), only-if-changed
         addons = work / "addons"
         (addons / "Hoard").mkdir(parents=True, exist_ok=True)
-        crec, ctext = crowd_prices.refresh(addons, now, cloud.get("crowd"), fetch=tsm_fetch, cache_dir=data / "tsm")
-        cloud["crowd"] = crec
+        ctext = ""
+        if (SEAL_TSM and mkey is None and not tsm_bytes(data)
+                and now - int(last.get("matched") or 0) < B.MATCH_EVERY):
+            # no key = no place to keep the files, so asking every hour would download the same file every hour: only the weekly house check does
+            log.append("TSM prices: not asked (no key to keep them with)")
+        else:
+            crec, ctext = crowd_prices.refresh(addons, now, cloud.get("crowd"), fetch=tsm_fetch, cache_dir=data / "tsm")
+            cloud["crowd"] = crec
         if ctext:
             log.append(ctext)
 
@@ -776,6 +806,9 @@ def collect(now, api, env, work_dir, repo_dir=THIS_DIR, blizzard_http=None, tsm_
         # 6. put it all back: the state first, then the status that points at it
         cloud["v"] = 1
         _write_json(data / "cloud.json", cloud)
+        # TSM's sealed copy goes first: were the state (its "only if changed" tags) saved and the copy not, an old copy would pass for the new one
+        if SEAL_TSM and mkey is not None and tsm_bytes(data) not in (tsm_had, {}):
+            api.upload(rel, TSM_SEALED, sealed.seal(sealed.derive(mkey, TSM_LABEL), pack_state(data, TSM_FILES)))
         api.upload(rel, STATE_ASSET, pack_state(data))
         st_alerts = _read_json(data / ALERTS_STATE, {})
         if mkey is not None and isinstance(st_alerts, dict) and (got_new or not asset(rel, ALERTS_SEALED)):

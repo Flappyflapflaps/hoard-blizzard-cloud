@@ -117,7 +117,7 @@ FLOOR_ZONE = 1.25                                      # a sale at or under floo
 BUYERS_MAX = 12                                        # buyer prices sent per roll: all of them up to this, else an even spread keeping the lowest and highest
 REQ_LEVEL_FILE = THIS_DIR / "cloud" / "hoard" / "req_levels.csv"   # item id -> required level, made from Hoard's ItemFacts_Data.lua (--req-levels)
 
-# THE WEEK TABLE (21 Dec 2026; the owner approved two new test lanes for bargain gear): their rule values a piece at the MEDIAN of its real sales
+# THE WEEK TABLE (21 Dec 2026): a piece's week value is the MEDIAN of its real sales
 # over the last 7 DAYS (3 or more sales), so the block carries B.week = { ["itemID"] or ["itemID:suffix"] = { median, sales } } (week_rows).
 # Single pieces only: a key with any vanished listing of more than 1 in the window stacks and is left out. Only the main house gets it.
 # Undo: WEEK_ON = False (the block byte for byte as before, and the cloud reads back 3-4 sold days again, not 8).
@@ -125,12 +125,15 @@ WEEK_ON = True
 WEEK_DAYS = 7                                          # the window: sales gone within this many days before the snapshot
 WEEK_MIN_SALES = 3                                     # a key needs this many single sales in the window before it has a row
 WEEK_HOUSES = (114,)                                   # Normal Horde main only: every other house's block is exactly as before
-# 24 Dec 2026 (Hoard SPEC 427): Hoard's 25% price test ends its asks in these coppers so readers can take the lift off again (Hoard's
-# Pricing.LONE_MARKS; a test pins the two together). An even count's mean of the two middle prices lost that mark, so for a ROLL key
-# whose middle pair holds a marked price the week row is the LOWER of the two. False = the plain mean for every key, as before.
-# 25 Dec 2026 (Hoard SPEC 438): the 50% group of that test ends its first ask in 17 copper (Hoard's Pricing.LONE_HIGH.mark), kept the same way.
+# 24 Dec 2026: for a ROLL key whose middle pair holds a price ending in one of these coppers, the week row is the LOWER of
+# the two middle prices, not their mean, so the ending is kept. False = the plain mean for every key, as before.
+# 25 Dec 2026: 17 added to the list.
 WEEK_KEEP_MARK = True
 WEEK_LONE_MARKS = (77, 67, 57, 17)
+# 28 Dec 2026: the median of an even count is the mean of its two middle prices, and a reader cannot get those back from a mean. So a
+# ROLL key with an even count whose two middle prices differ carries them too: { median, sales, lower middle, upper middle }. The first
+# two figures are exactly as before, for every reader. False = two figures a row, as before.
+WEEK_PAIR = True
 
 
 def sold_hours():
@@ -793,8 +796,18 @@ def _week_mid(key, xs):
     return (xs[n // 2 - 1] + xs[n // 2]) // 2
 
 
+def _week_pair(key, xs):
+    """[lower middle, upper middle] of one ROLL key's prices when their count is even and the two differ, else [] (WEEK_PAIR)."""
+    xs = sorted(xs)
+    n = len(xs)
+    if WEEK_PAIR and n and n % 2 == 0 and ":" in key and xs[n // 2 - 1] != xs[n // 2]:
+        return [xs[n // 2 - 1], xs[n // 2]]
+    return []
+
+
 def week_rows(data_dir, now, days=WEEK_DAYS):
-    """{key: [median copper, sales]} over the last `days` days of the sold log (THE WEEK TABLE), for keys with WEEK_MIN_SALES or more.
+    """{key: [median copper, sales]} over the last `days` days of the sold log (THE WEEK TABLE), for keys with WEEK_MIN_SALES or more
+    (a roll key with an even count and two different middle prices: [median, sales, lower middle, upper middle], WEEK_PAIR).
     A sale counts as _sold_marks counts one (the same row checks, gone within the window and at most an hour after now, the cheapest of
     its key when it went x SOLD_PRICE_SLACK) and only when its quantity is 1: a key with ANY valid row of quantity over 1 in the window
     (cheapest or not: a stack that went, sold or cancelled, says the item stacks) is left out altogether. The sold log does not say
@@ -830,7 +843,7 @@ def week_rows(data_dir, now, days=WEEK_DAYS):
         for key, xs in units.items():
             if key in stacks or len(xs) < WEEK_MIN_SALES:
                 continue
-            out[key] = [_week_mid(key, xs), len(xs)]
+            out[key] = [_week_mid(key, xs), len(xs)] + _week_pair(key, xs)
         return out
     except Exception:  # noqa: BLE001 - the week table is a courtesy: never stops the figures
         return {}
@@ -940,9 +953,9 @@ def _six_rows(units, units3):
 
 
 # THE ODD-SALES TABLE (28 Dec 2026, Hoard SPEC 470). For the main house the block carries
-# B.odd = { v = 1, steps = { 4, 5, 6, 8 }, ks = { 6, 8 }, count = { [step] = N }, rows = { [step] = { ["itemID:suffix"] = { mid72, n72, midWeek, nWeek, k6, k8 } } },
+# B.odd = { v = 1, steps = { 4, 5, 6, 8 }, ks = { 6, 8 }, count = { [step] = N }, rows = { [step] = { ["itemID:suffix"] = { mid72, n72, midWeek, nWeek, k6, k8 [, lower, upper] } } },
 # few = { ["itemID:suffix"] = 1 } }. rows, for each step: rolls whose week holds sales over that many times their own four-week middle, and their
-# figures without those. few: rolls with a short history. No other table changes.
+# figures without those (lower, upper = the week's two middle prices, as WEEK_PAIR says). few: rolls with a short history. No other table changes.
 # Undo: ODD_ON = False (the block byte for byte as before, and the cloud reads back 8 sold days again, not 29).
 ODD_ON = True
 ODD_DAYS = 28                                          # how far back a roll's own usual price looks
@@ -972,7 +985,8 @@ def odd_rows(data_dir, now, floors=None, req_of=None):
     any valid row of quantity over 1 in the week is left out. usual = the lower middle of the counted sales gone within ODD_DAYS but not within
     SOLD_PRICE_HOURS_3D. Without the odd ones: mid72 / n72 = the lower middle and count of the 72 h buyer sales (buyer_split's rule, floors =
     level_floors' answer; all of them when none is a buyer sale), midWeek / nWeek = week_rows' median and count, then the k-th highest (0 = fewer
-    sales than that). A window with nothing left says usual, 0. Never raises."""
+    sales than that). A window with nothing left says usual, 0. An even week whose two middle prices differ ends with those two (WEEK_PAIR).
+    Never raises."""
     import time as _t
     try:
         now = int(now)
@@ -1029,7 +1043,7 @@ def odd_rows(data_dir, now, floors=None, req_of=None):
                 pay = buyers or left3
                 high = sorted(left, reverse=True)
                 row = [_lower_mid(pay) if pay else usual, len(pay), _week_mid(key, left) if left else usual, len(left)]
-                out[step][key] = row + [high[k - 1] if len(high) >= k else 0 for k in PROVEN_KS]
+                out[step][key] = row + [high[k - 1] if len(high) >= k else 0 for k in PROVEN_KS] + _week_pair(key, left)
         return {"rows": out, "few": few}
     except Exception:  # noqa: BLE001 - the table is a courtesy: never stops the figures
         return None
@@ -1207,11 +1221,11 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     when floors is given, even empty: floors=None leaves the text exactly as before; book (Hoard SPEC 407, book_rows): every listing of the
     snapshot, packed, as B.book = { v = 1, snap = <updated>, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = "unitxqty[xn],..." } };
     book=None or empty leaves the text exactly as before; week (THE WEEK TABLE, week_rows): B.week = { v = 1, days = WEEK_DAYS,
-    min = WEEK_MIN_SALES, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = { median, sales } } }; week=None, empty or WEEK_ON
+    min = WEEK_MIN_SALES, count = <keys>, rows = { ["itemID"] or ["itemID:suffix"] = { median, sales [, lower middle, upper middle] } } }; week=None, empty or WEEK_ON
     off leaves the text exactly as before; proven (THE PROVEN-BUYERS TABLE, proven_rows): B.proven = { v = 1, days = WEEK_DAYS,
     ks = { PROVEN_KS }, indexHours, index (only when known), indexN, count = <keys>, rows = { ["itemID:suffix"] = { one price per k } } };
     proven=None, no good row or PROVEN_ON off leaves the text exactly as before; odd (THE ODD-SALES TABLE, odd_rows): B.odd = { v = 1, steps, ks,
-    count = { [step] = <keys> }, rows = { [step] = { ["itemID:suffix"] = { six whole numbers } } }, few = { ["itemID:suffix"] = 1 } }; odd=None or ODD_ON off: as before)
+    count = { [step] = <keys> }, rows = { [step] = { ["itemID:suffix"] = { six whole numbers, or eight } } }, few = { ["itemID:suffix"] = 1 } }; odd=None or ODD_ON off: as before)
     24 Nov 2026: the rows are NOT inside an "if ... then ... end" (Lua 5.1 cannot jump over a block that big: "control structure too long", and
     then the game reads NONE of CrowdPrices.lua, TSM's prices included). They are built in a local table, BLOCK_CHUNK rows per little function
     (each Lua 5.1 function holds at most 262,143 different numbers and words), and handed to Hoard by one short "if" at the end."""
@@ -1241,11 +1255,12 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
                        and all(ch.isdigit() or ch in "x," for ch in v)) if BOOK_ON else []
     if good_book:
         out.append(f"B.book = {{ v = 1, snap = {int(updated)}, count = {len(good_book)}, rows = {{}} }}")
-    good_week = sorted((k, (int(v[0]), int(v[1]))) for k, v in (week or {}).items() if isinstance(k, str) and k
+    good_week = sorted((k, tuple(int(x) for x in v)) for k, v in (week or {}).items() if isinstance(k, str) and k
                        and all(p.lstrip("-").isdigit() for p in k.split(":")) and len(k.split(":")) <= 2
-                       and isinstance(v, (list, tuple)) and len(v) == 2
+                       and isinstance(v, (list, tuple)) and len(v) in (2, 4)
                        and all(isinstance(x, int) and not isinstance(x, bool) for x in v)
-                       and 1 <= v[0] <= MAX_COPPER and 1 <= v[1] <= MAX_AUCTIONS) if WEEK_ON and isinstance(week, dict) else []
+                       and 1 <= v[0] <= MAX_COPPER and 1 <= v[1] <= MAX_AUCTIONS
+                       and (len(v) == 2 or 1 <= v[2] < v[3] <= MAX_COPPER)) if WEEK_ON and isinstance(week, dict) else []
     if good_week:
         out.append(f"B.week = {{ v = 1, days = {int(WEEK_DAYS)}, min = {int(WEEK_MIN_SALES)}, count = {len(good_week)}, rows = {{}} }}")
 
@@ -1274,8 +1289,10 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
         def roll(k):
             return isinstance(k, str) and len(k.split(":")) == 2 and all(p.lstrip("-").isdigit() for p in k.split(":"))
         def good(v):
-            return (isinstance(v, (list, tuple)) and len(v) == 4 + len(PROVEN_KS)
-                    and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= MAX_COPPER for x in v) and v[0] >= 1 and v[2] >= 1)
+            six = 4 + len(PROVEN_KS)
+            return (isinstance(v, (list, tuple)) and len(v) in (six, six + 2)
+                    and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= MAX_COPPER for x in v) and v[0] >= 1 and v[2] >= 1
+                    and (len(v) == six or 1 <= v[six] < v[six + 1]))
         good_odd = {int(step): sorted((k, tuple(v)) for k, v in (odd["rows"].get(step) or {}).items() if roll(k) and good(v)) for step in ODD_STEPS}
         good_few = sorted(k for k in odd.get("few") or () if roll(k))
         out.append(f"B.odd = {{ v = 1, steps = {{ {', '.join(str(step) for step in good_odd)} }}, ks = {{ {', '.join(str(int(k)) for k in PROVEN_KS)} }}, "
@@ -1296,7 +1313,7 @@ def block_lua(house, name, updated, summary, rates, hours, piles=None, sold=None
     if sold:
         chunks("sold", [f'["{k}"]={{{",".join(str(int(x)) for x in v)}}},' for k, v in safe])
     if good_week:
-        chunks("week.rows", [f'["{k}"]={{{m},{n}}},' for k, (m, n) in good_week])
+        chunks("week.rows", [f'["{k}"]={{{",".join(str(x) for x in v)}}},' for k, v in good_week])
     if good_proven:
         chunks("proven.rows", [f'["{k}"]={{{",".join(str(x) for x in v)}}},' for k, v in good_proven])
     for step, rows in good_odd.items():
